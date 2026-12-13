@@ -280,6 +280,40 @@ VARIABLES: Dict[str, List[Var]] = {
            "Massman (2000) spectral correction factor of w'co2', the "
            "leading covariance of Fc_wpl_pf, true over measured; not "
            "applied to the stored flux"),
+        _v("gas_diag_frac", "1",
+           "fraction of the period's samples masked by the IRGA gas "
+           "diagnostic word or signal strength, after padding; their H2O and "
+           "CO2 are set to NaN (diagnosticTest.gasDiagnosticMode = sample only)"),
+        _v("gas_mask_rel_h2o", "1",
+           "relative change of the conditioned w'h2o' covariance when every "
+           "masked run is widened by gasMaskStabilityBuffer, over "
+           "max(|cov|, run median |cov|); NaN without masked samples "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_mask_rel_co2", "1",
+           "relative change of the conditioned w'co2' covariance when every "
+           "masked run is widened by gasMaskStabilityBuffer, over "
+           "max(|cov|, run median |cov|); NaN without masked samples "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_reject", "1",
+           "IRGA gas diagnostic rejection of either gas: 0 kept, 1 masked "
+           "fraction above maxGasDiagnosticPercent, 2 mask stability of the "
+           "H2O or CO2 covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_reject_h2o", "1",
+           "IRGA gas diagnostic rejection of the H2O terms (LE, the H2O "
+           "statistics and every WPL term built on H2O): 0 kept, 1 masked "
+           "fraction above maxGasDiagnosticPercent, 2 mask stability of the "
+           "w'h2o' covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only). The sensible heat flux with "
+           "the humidity (Schotanus) correction (H_raw, H_pf, w_t_air_cov_*) "
+           "is also NaN, as under the whole-record H2O flag, and Fc falls "
+           "with LE through its WPL term"),
+        _v("gas_reject_co2", "1",
+           "IRGA gas diagnostic rejection of the CO2 terms (Fc and the CO2 "
+           "statistics): 0 kept, 1 masked fraction above "
+           "maxGasDiagnosticPercent, 2 mask stability of the w'co2' "
+           "covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only)"),
     ],
     "co2_flux": [
         _v("w_co2_cov_raw", "kg m-2 s-1", "covariance w'rho_c' (CO2 mass flux), unrotated sonic axes", "Fc_w", "{hn}m w':CO2(kg/m^2s)"),

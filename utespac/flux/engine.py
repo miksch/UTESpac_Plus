@@ -135,6 +135,58 @@ def _skew(x: np.ndarray) -> float:
     return float(scipy_skew(v, bias=False))
 
 
+# Statistics that depend on the IRGA H2O series, by output group: the H2O
+# terms themselves and every WPL variant, whose rhov_ext / rhoc_ext carry
+# H2O' and the H2O-corrected T_air'. Set to NaN when the sample-mode gas
+# diagnostic rejects the H2O of a period (gas_reject_h2o > 0).
+_H2O_DEPENDENT = {
+    "sigma": ("h2o_sigma", "co2_wpl_sigma"),
+    "correlation": ("u_w__w_h2o_corr_pf", "w_h2o__w_theta_v_corr_pf", "w_h2o_corr_pf",
+                    "u_w__w_h2o_wpl_corr_pf", "w_h2o_wpl__w_theta_v_corr_pf",
+                    "w_h2o_wpl_corr_pf", "u_w__w_co2_wpl_corr_pf",
+                    "w_co2_wpl__w_theta_v_corr_pf", "w_co2_wpl_corr_pf"),
+    "eta": ("w_h2o_eta_pf", "w_h2o_wpl_eta_pf", "w_co2_wpl_eta_pf"),
+    "delta_flux": ("w_h2o_delta_flux_pf", "w_h2o_wpl_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
+    "delta_time": ("w_h2o_delta_time_pf", "w_h2o_wpl_delta_time_pf", "w_co2_wpl_delta_time_pf"),
+    "skewness": ("h2o_skew", "h2o_wpl_skew", "co2_wpl_skew"),
+    "scalar_flux_lateral": ("u_h2o_cov_pf", "v_h2o_cov_pf", "u_h2o_wpl_cov_pf",
+                            "v_h2o_wpl_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
+    "transport": ("w_h2o_transport_pf", "w_h2o_wpl_transport_pf", "w_co2_wpl_transport_pf"),
+    "co2_flux": ("w_co2_wpl_cov_pf",),
+}
+
+# Statistics that depend on the IRGA CO2 series, by output group. Set to
+# NaN when the sample-mode gas diagnostic rejects the CO2 of a period
+# (gas_reject_co2 > 0).
+_CO2_DEPENDENT = {
+    "sigma": ("co2_sigma", "co2_wpl_sigma"),
+    "correlation": ("u_w__w_co2_wpl_corr_pf", "w_co2_wpl__w_theta_v_corr_pf", "w_co2_corr_pf",
+                    "w_co2_wpl_corr_pf", "u_w__w_co2_corr_pf", "w_co2__w_theta_v_corr_pf"),
+    "eta": ("w_co2_eta_pf", "w_co2_wpl_eta_pf"),
+    "delta_flux": ("w_co2_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
+    "delta_time": ("w_co2_delta_time_pf", "w_co2_wpl_delta_time_pf"),
+    "skewness": ("co2_skew", "co2_wpl_skew"),
+    "scalar_flux_lateral": ("u_co2_cov_pf", "v_co2_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
+    "transport": ("w_co2_transport_pf", "w_co2_wpl_transport_pf"),
+    "co2_flux": ("co2_mole_fraction",),
+}
+
+
+def _blank_present(r: "PeriodResult", keys: Dict[str, tuple]) -> None:
+    """Set to NaN each value of *keys* (group to names) that *r* holds.
+
+    Values *r* does not hold stay absent, so a level without the gas
+    gains no columns.
+    """
+    for table, names_ in keys.items():
+        vals = r.values.get(table)
+        if vals is None:
+            continue
+        for k in names_:
+            if k in vals:
+                vals[k] = np.nan
+
+
 def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
                    jj: int, s0: int, s1: int, t: np.ndarray) -> PeriodResult:
     """All flux statistics of level *lev* for period *jj* (samples ``s0:s1``)."""
@@ -543,6 +595,14 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
             r.samples["rhoCO2Prime"] = rho_CO2p * 1e6
             r.samples["rhoCO2extenalPrime"] = rhoc_ext * 1e6
 
+    # ---- sample-mode IRGA gas diagnostic: the statistics of a rejected gas
+    #      go with its fluxes (mean mode carries no gas_mask_qc) ----
+    if lev.gas_mask_qc is not None:
+        if lev.gas_mask_qc["gas_reject_h2o"][jj] > 0:
+            _blank_present(r, _H2O_DEPENDENT)
+        if lev.gas_mask_qc["gas_reject_co2"][jj] > 0:
+            _blank_present(r, _CO2_DEPENDENT)
+
     # ---- H in W m-2 (DECIDE 10): rho cp times the temperature covariance,
     #      with the reference-level rho and cp the group also stores ----
     rho_cp = ((ref.rho[jj] if jj < len(ref.rho) else np.nan)
@@ -553,12 +613,17 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
 
     # ---- SSITC + SS-only quality flags (ForestComplexTerrain) ----
     has_co2 = lev.h2o is not None and lev.co2 is not None
+    # Sample mode: Fc_wpl_pf takes LE_wpl_pf and the H2O-corrected w'T_air'
+    # in its WPL terms, so an H2O rejection also marks Fc bad
+    fc_flag = co2f
+    if lev.gas_mask_qc is not None:
+        fc_flag = co2f or bool(lev.gas_mask_qc["gas_reject_h2o"][jj] > 0)
     (tau_ssitc, tau_ss, H_ssitc, H_ss, LE_ssitc, LE_ss, FC_ssitc, FC_ss) = calc_ssitc_flags(
         wPF_P, uPF_P, vPF_P, ThvP,
         H2Op, rhov_ext,
         rho_CO2p if has_co2 else None, rhoc_ext if has_co2 else None,
         ustar, L_val,
-        rot, tsf, h2of, co2f,
+        rot, tsf, h2of, fc_flag,
         opts.n_sub, lev.height, opts.displacement_height,
         canopy_height=opts.canopy_height,
         use_canopy_itc=opts.use_canopy_itc,
@@ -579,6 +644,12 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
             {"H": r.get("sensible_heat", "H_pf"),
              "LE": r.get("latent_heat", "LE_wpl_pf"),
              "Fc": r.get("co2_flux", "Fc_wpl_pf")}, has_co2))
+
+    # ---- sample-mode IRGA gas diagnostic: masked fraction, mask stability ----
+    if lev.gas_mask_qc is not None:
+        for key in ("gas_diag_frac", "gas_mask_rel_h2o", "gas_mask_rel_co2", "gas_reject",
+                    "gas_reject_h2o", "gas_reject_co2"):
+            r.values["flux_qc"][key] = float(lev.gas_mask_qc[key][jj])
     return r
 
 

@@ -50,7 +50,11 @@ LEGACY_INFO = {
     "windDirectionTest": {"envelopeSize": 20},
     "nanTest": {"maxPercent": 55},
     "diagnosticTest": {"H2OminSignal": 0.7, "CO2minSignal": 0.7, "meanGasDiagnosticLimit": 0.1,
-                       "meanSonicDiagnosticLimit": 50, "meanLiGasDiagnosticLimit": 220},
+                       "meanSonicDiagnosticLimit": 50, "meanLiGasDiagnosticLimit": 220,
+                       "gasDiagnosticMode": "mean", "maxGasDiagnosticPercent": 1.0,
+                       "minSampleSignal": 0.7, "sampleSignalMargin": 0.022,
+                       "gasMaskPadSeconds": 0.6, "gasMaskStabilityBuffer": 10.0,
+                       "gasMaskStabilityLimit": 0.05},
 }
 
 
@@ -179,6 +183,23 @@ def test_cwd_override_and_partial_file(tmp_path, monkeypatch):
     assert c.qc.nanMaxPercent == 40
     info = c.to_info()
     assert info["spikeTest"]["spikeDef"]["w"] == 4.0 and info["nanTest"]["maxPercent"] == 40
+
+
+def test_gas_diagnostic_mode_round_trip(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "qc.toml").write_text(
+        '[diagnosticTest]\ngasDiagnosticMode = "sample"\nmaxGasDiagnosticPercent = 0.5\n')
+    c = RunConfig.from_config(rootFolder="r")
+    assert c.qc.diagnosticTest.gasDiagnosticMode == "sample"
+    assert c.qc.diagnosticTest.maxGasDiagnosticPercent == 0.5
+    assert c.qc.diagnosticTest.meanGasDiagnosticLimit == 0.1          # partial section
+    diag = c.to_info()["diagnosticTest"]
+    assert diag["gasDiagnosticMode"] == "sample" and diag["maxGasDiagnosticPercent"] == 0.5
+    assert QCConfig.from_config({"diagnosticTest": diag}).diagnosticTest == c.qc.diagnosticTest
+    (tmp_path / "config" / "qc.toml").write_text('[diagnosticTest]\ngasDiagnosticMode = "any"\n')
+    with pytest.raises(ValueError, match="gasDiagnosticMode must be 'mean' or 'sample'"):
+        RunConfig.from_config(rootFolder="r")
 
 
 def test_explicit_file_and_dict(tmp_path, monkeypatch):

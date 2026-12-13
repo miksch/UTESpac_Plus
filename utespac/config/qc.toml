@@ -70,3 +70,33 @@ CO2minSignal = 0.7
 meanGasDiagnosticLimit = 0.1
 meanSonicDiagnosticLimit = 50
 meanLiGasDiagnosticLimit = 220
+gasDiagnosticMode = "mean"   # "mean": flag the period when the mean irgaGasDiag word
+                             # reaches meanGasDiagnosticLimit; "sample": NaN the H2O
+                             # and CO2 samples whose word is non-zero or missing or
+                             # whose signal strength drops below its period median minus
+                             # sampleSignalMargin or below minSampleSignal, padded by
+                             # gasMaskPadSeconds; flag the period above
+                             # maxGasDiagnosticPercent (both gases) or, per gas, when
+                             # the w'h2o' or w'co2' covariance changes by more than
+                             # gasMaskStabilityLimit as the mask widens by
+                             # gasMaskStabilityBuffer. Fc also falls with LE through
+                             # its WPL terms under H2O-only rejection. [NOVEL]: the
+                             # per-sample screen has no cited source (user sign-off
+                             # 2026-11-25).
+maxGasDiagnosticPercent = 1.0  # [%] of the period's samples (sample mode only).
+                             # [ASSUMED], not a cited value; observed masked share
+                             # in the development data at most 1.94 % (7.44 m).
+minSampleSignal = 0.7        # [-] per-sample H2O/CO2 signal strength floor (sample
+                             # mode only). [CITED] IRGASON manual Sec 9.3, p. 28,
+                             # window-cleaning level (library/writeups/
+                             # instrument_specs.md:167, I34); its use as a per-sample
+                             # mask is not the manual's.
+sampleSignalMargin = 0.022   # [-] drop below the period median signal strength
+                             # (sample mode only). [SITE-TUNED], p0.001 of the clean-
+                             # record residual of the development IRGASONs, 5 days.
+gasMaskPadSeconds = 0.6      # [s] padding of every masked run (sample mode only).
+                             # [SITE-TUNED], development IRGASONs: the gas excess
+                             # beyond unpadded mask runs ends by about 0.3 s.
+gasMaskStabilityBuffer = 10.0  # [s] extra widening of the stability test. [ASSUMED]
+gasMaskStabilityLimit = 0.05   # [-] relative covariance change limit, per gas.
+                             # [ASSUMED]

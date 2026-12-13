@@ -47,12 +47,38 @@ class SpikeTestConfig:
 
 @dataclass(frozen=True)
 class DiagnosticTestConfig:
-    """Sensor diagnostic limits (``[diagnosticTest]``)."""
+    """Sensor diagnostic limits (``[diagnosticTest]``).
+
+    ``gasDiagnosticMode`` selects how the IRGASON/EC150 gas diagnostic
+    word (``irgaGasDiag``) is applied. ``"mean"`` flags a period whose
+    mean word reaches ``meanGasDiagnosticLimit``. ``"sample"`` sets H2O
+    and CO2 to NaN at every sample whose word is non-zero or missing, or
+    whose H2O or CO2 signal strength lies more than ``sampleSignalMargin``
+    below its period median or below ``minSampleSignal``, padded by
+    ``gasMaskPadSeconds`` on both sides. It flags both gases of the period
+    when those samples exceed ``maxGasDiagnosticPercent`` of it, and the
+    H2O (CO2) of the period when the H2O (CO2) covariance with w changes
+    by more than ``gasMaskStabilityLimit`` as every masked run is widened
+    by ``gasMaskStabilityBuffer``. Fc also falls with LE through its WPL
+    terms under H2O-only rejection.
+    """
     H2OminSignal: float = 0.7
     CO2minSignal: float = 0.7
     meanGasDiagnosticLimit: float = 0.1
     meanSonicDiagnosticLimit: float = 50
     meanLiGasDiagnosticLimit: float = 220
+    gasDiagnosticMode: str = "mean"        # "mean" or "sample"
+    maxGasDiagnosticPercent: float = 1.0   # [%] sample mode only
+    minSampleSignal: float = 0.7           # [-] sample mode only
+    sampleSignalMargin: float = 0.022      # [-] sample mode only
+    gasMaskPadSeconds: float = 0.6         # [s] sample mode only
+    gasMaskStabilityBuffer: float = 10.0   # [s] sample mode only
+    gasMaskStabilityLimit: float = 0.05    # [-] sample mode only
+
+    def __post_init__(self):
+        if self.gasDiagnosticMode not in ("mean", "sample"):
+            raise ValueError(f"diagnosticTest.gasDiagnosticMode must be 'mean' or 'sample', "
+                             f"got {self.gasDiagnosticMode!r}")
 
 
 @dataclass(frozen=True)

@@ -42,10 +42,252 @@ def _table_matrix(ds: xr.Dataset, labels: Sequence[str]) -> np.ndarray:
     return np.column_stack([to_datenum(ds[TIME_HF].values)] + [ds[lab].values for lab in labels[1:]])
 
 
+def _dilate(mask: np.ndarray, k: int) -> np.ndarray:
+    """*mask* widened by *k* samples on both sides of every True run."""
+    if k <= 0 or not mask.any():
+        return mask.copy()
+    n = len(mask)
+    c = np.concatenate(([0], np.cumsum(mask, dtype=np.int64)))
+    i = np.arange(n)
+    return (c[np.minimum(n, i + k + 1)] - c[np.maximum(0, i - k)]) > 0
+
+
+def _table_bounds(t: np.ndarray, avg_per: float) -> np.ndarray:
+    """Period edges of a table, as used by :func:`block_average`."""
+    return period_bounds(len(t), n_periods(t, avg_per))
+
+
+def _irga_columns(run: Run, name: str, lab: Sequence[str], height: float, fields) -> list:
+    """Column indices in table *name* of the given IRGA fields at *height*."""
+    out = []
+    for f in fields:
+        s = run.sensors.at(f, height)
+        if s is not None and s.table == name and s.column in lab:
+            out.append(lab.index(s.column))
+    return out
+
+
+def _mask_gas_diagnostic(run: Run, name: str, mat: np.ndarray, labels: Sequence[str],
+                         hz: float) -> tuple:
+    """Sample-wise IRGA gas diagnostic (``gasDiagnosticMode = "sample"``).
+
+    For every ``irgaGasDiag`` column of table *name*, a sample is masked
+    where
+
+    * the diagnostic word is non-zero or NaN,
+    * the ``irgaH2OsigStrength`` or ``irgaCO2sigStrength`` of the same
+      height and table lies more than ``diagnosticTest.sampleSignalMargin``
+      below the median of that signal over the sample's averaging period,
+    * either signal strength is below ``diagnosticTest.minSampleSignal``.
+
+    The sample floor is strict (``signal < minSampleSignal``), whereas the
+    period-mean signal test of :func:`utespac.flux.levels.build_level`
+    flags a mean at or below its floor (``<=``). Every masked run is then
+    widened by ``ceil(gasMaskPadSeconds * hz)`` samples on both sides (the
+    pad rounds up to whole samples), and the masked samples are set to NaN
+    in the ``irgaH2O`` and ``irgaCO2`` columns of that height and table.
+    *mat* is modified in place.
+
+    The diagnostic word marks the edges of an optical-path obstruction
+    and lags its onset by one or two samples; the signal strength falls
+    over the whole obstruction but can stay above the absolute floor, so
+    the drop relative to the period's own clean level masks the interior
+    and the padding covers the onset.
+
+    Parameters
+    ----------
+    run : Run
+        Run whose ``site["diagnosticTest"]`` holds the limits.
+    name : str
+        Table name.
+    mat : ndarray
+        ``(n_samples, n_cols)`` table matrix, column 0 the datenum.
+    labels : sequence of str
+        Column labels of *mat*.
+    hz : float
+        Scan frequency of the table [Hz].
+
+    Returns
+    -------
+    bad_cols : ndarray of float
+        ``(n_samples, n_cols)``, 1 where a sample of the column's height
+        is masked (after padding) and counts toward the period fraction,
+        0 where it does not, NaN in every column that is not an
+        ``irgaGasDiag`` column. A sample whose word is NaN while H2O and
+        CO2 are both NaN already (a logger gap) is masked without
+        counting, since the mask changes no data there, and is not padded.
+    counted : dict of int to ndarray of bool
+        The counted mask of each ``irgaGasDiag`` column index.
+
+    Warns
+    -----
+    UserWarning
+        Once per table, naming the heights whose diagnostic word is NaN at
+        every sample where H2O or CO2 is finite (a column mapped in the
+        header but not logged); every gas sample of those heights is masked.
+    """
+    lab = list(labels)
+    cfg = run.site.get("diagnosticTest", {})
+    min_sig = cfg.get("minSampleSignal")
+    margin = cfg.get("sampleSignalMargin")
+    pad = int(np.ceil(float(cfg.get("gasMaskPadSeconds") or 0.0) * hz - 1e-9))
+    bounds = _table_bounds(mat[:, 0], run.site["avgPer"]) if margin is not None else None
+    bad_cols = np.full(mat.shape, np.nan)
+    counted_by_col = {}
+    unlogged = []
+    for sd in run.sensors.by_field("irgaGasDiag"):
+        if sd.table != name or sd.column not in lab:
+            continue
+        diag = mat[:, lab.index(sd.column)]
+        bad = (diag != 0) | np.isnan(diag)
+        for j in _irga_columns(run, name, lab, sd.height,
+                               ("irgaH2OsigStrength", "irgaCO2sigStrength")):
+            sig = mat[:, j]
+            with np.errstate(invalid="ignore"):
+                if min_sig is not None:
+                    bad |= sig < min_sig
+                if margin is not None:
+                    for a, b in zip(bounds[:-1], bounds[1:]):
+                        seg = sig[a:b]
+                        if np.isfinite(seg).any():
+                            bad[a:b] |= seg < np.nanmedian(seg) - margin
+        gas = _irga_columns(run, name, lab, sd.height, ("irgaH2O", "irgaCO2"))
+        gas_nan = np.isnan(mat[:, gas]).all(axis=1) if gas else np.ones(len(diag), dtype=bool)
+        gap = np.isnan(diag) & gas_nan
+        if (~gas_nan).any() and np.isnan(diag[~gas_nan]).all():
+            unlogged.append(sd.height)
+        padded = _dilate(bad & ~gap, pad) | bad
+        counted = padded & ~gap
+        bad_cols[:, lab.index(sd.column)] = counted
+        counted_by_col[lab.index(sd.column)] = counted
+        for j in gas:
+            mat[padded, j] = np.nan
+    if unlogged:
+        msg = (f"irgaGasDiag is NaN at every sample with finite H2O or CO2 in table {name} "
+               f"at {', '.join(f'{h:g}' for h in unlogged)} m (column mapped but not logged); "
+               "every gas sample there is masked")
+        warnings.warn(msg)
+        run.warnings.append(msg)
+    return bad_cols, counted_by_col
+
+
+def _cov(w: np.ndarray, x: np.ndarray, keep: np.ndarray) -> float:
+    """Covariance of *w* and *x* over *keep* with the means removed; NaN
+    below two samples."""
+    ok = keep & np.isfinite(w) & np.isfinite(x)
+    if ok.sum() < 2:
+        return np.nan
+    ww, xx = w[ok], x[ok]
+    return float(np.mean((ww - ww.mean()) * (xx - xx.mean())))
+
+
+def _gas_mask_stability(run: Run, name: str, mat: np.ndarray, labels: Sequence[str],
+                        counted_by_col: Dict[int, np.ndarray], hz: float) -> Dict[str, np.ndarray]:
+    """Sensitivity of the gas covariances to the width of the sample mask.
+
+    For every averaging period that holds a counted masked sample, the
+    covariances of the sonic ``w`` with ``irgaH2O`` and ``irgaCO2`` of the
+    same height and table are computed on the conditioned series *mat*
+    with the mask as built (``cov0``) and with every masked run widened
+    by a further ``round(gasMaskStabilityBuffer * hz)`` samples
+    (``cov1``; the buffer rounds to the nearest whole sample, unlike the
+    pad of :func:`_mask_gas_diagnostic`, which rounds up), means removed
+    per period. The relative change is
+
+    ``|cov1 - cov0| / max(|cov0|, median_j |cov0_j|)``,
+
+    the median taken over all periods of the table held by the run with a
+    finite covariance, nights included, which bounds the change of a
+    near-zero covariance by the run's typical one. The reference therefore
+    depends on the length of the run and on its share of night periods.
+    A period whose H2O change exceeds ``diagnosticTest.gasMaskStabilityLimit``
+    is marked unstable for H2O, and one whose CO2 change exceeds it is
+    marked unstable for CO2; the two gases are judged separately.
+
+    Parameters
+    ----------
+    run : Run
+        Run whose ``site["diagnosticTest"]`` holds the buffer and limit
+        and whose ``site["avgPer"]`` sets the averaging periods.
+    name : str
+        Table name.
+    mat : ndarray
+        ``(n_samples, n_cols)`` conditioned table matrix, column 0 the
+        datenum.
+    labels : sequence of str
+        Column labels of *mat*.
+    counted_by_col : dict of int to ndarray of bool
+        The counted mask of each ``irgaGasDiag`` column index, as returned
+        by :func:`_mask_gas_diagnostic`.
+    hz : float
+        Scan frequency of the table [Hz].
+
+    Returns
+    -------
+    dict of str to ndarray
+        ``gas_mask_rel_h2o``, ``gas_mask_rel_co2`` (relative changes,
+        NaN where the period holds no counted masked sample) and
+        ``gas_mask_unstable_h2o``, ``gas_mask_unstable_co2`` (1 or 0), each
+        ``(n_periods, n_cols)`` with NaN in every column that is not an
+        ``irgaGasDiag`` column.
+    """
+    lab = list(labels)
+    cfg = run.site.get("diagnosticTest", {})
+    buf = int(round(float(cfg.get("gasMaskStabilityBuffer") or 0.0) * hz))
+    limit = cfg.get("gasMaskStabilityLimit")
+    bounds = _table_bounds(mat[:, 0], run.site["avgPer"])
+    n_per = len(bounds) - 1
+    gases = (("irgaH2O", "gas_mask_rel_h2o", "gas_mask_unstable_h2o"),
+             ("irgaCO2", "gas_mask_rel_co2", "gas_mask_unstable_co2"))
+    out = {k: np.full((n_per, mat.shape[1]), np.nan)
+           for _, rel_key, stab_key in gases for k in (rel_key, stab_key)}
+    for col, counted in counted_by_col.items():
+        height = next(s.height for s in run.sensors.by_field("irgaGasDiag")
+                      if s.table == name and s.column == lab[col])
+        wj = _irga_columns(run, name, lab, height, ("w",))
+        for _, _, stab_key in gases:
+            out[stab_key][:, col] = 0.0
+        if not wj or limit is None:
+            continue
+        w = mat[:, wj[0]]
+        widened = _dilate(counted, buf)
+        for field, rel_key, stab_key in gases:
+            gj = _irga_columns(run, name, lab, height, (field,))
+            if not gj:
+                continue
+            x = mat[:, gj[0]]
+            cov0 = np.array([_cov(w[a:b], x[a:b], np.ones(b - a, dtype=bool))
+                             for a, b in zip(bounds[:-1], bounds[1:])])
+            ref = np.nanmedian(np.abs(cov0)) if np.isfinite(cov0).any() else np.nan
+            unstable = np.zeros(n_per, dtype=bool)
+            for j, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
+                if not counted[a:b].any() or not np.isfinite(cov0[j]):
+                    continue
+                cov1 = _cov(w[a:b], x[a:b], ~widened[a:b])
+                den = np.nanmax([abs(cov0[j]), ref])
+                rel = abs(cov1 - cov0[j]) / den if den > 0 and np.isfinite(cov1) else np.inf
+                out[rel_key][j, col] = rel
+                unstable[j] = rel > limit
+            out[stab_key][:, col] = unstable
+    return out
+
+
 def condition(run: Run, template: Dict[str, str]) -> Run:
     """QC every table in place; ``run.flags[<table>]`` gets ``spike``/``nan``
-    on ``(time, column)``."""
+    on ``(time, column)``.
+
+    With ``diagnosticTest.gasDiagnosticMode = "sample"`` the IRGA H2O and
+    CO2 samples flagged by their gas diagnostic word or their signal
+    strength, padded on both sides, are set to NaN before the QC tests
+    (:func:`_mask_gas_diagnostic`), and ``run.flags[<table>]`` also gets,
+    in each ``irgaGasDiag`` column (NaN in the other columns),
+    ``gas_diag_frac``, the per-period fraction of masked samples, and
+    ``gas_mask_rel_h2o``, ``gas_mask_rel_co2``, ``gas_mask_unstable_h2o``
+    and ``gas_mask_unstable_co2``, the sensitivity of the conditioned gas
+    covariances to a wider mask, per gas (:func:`_gas_mask_stability`).
+    """
     info = run.site
+    sample_mode = info.get("diagnosticTest", {}).get("gasDiagnosticMode", "mean") == "sample"
     for name in run.table_names:
         ds = run.tables.get(name)
         if ds is None:
@@ -53,14 +295,21 @@ def condition(run: Run, template: Dict[str, str]) -> Run:
         labels = run.headers[name][0]
         mat = _table_matrix(ds, labels)
         hz = float(ds.attrs.get("scan_hz", 20))
+        bad_cols, counted = (_mask_gas_diagnostic(run, name, mat, labels, hz) if sample_mode
+                             else (None, {}))
         mat, spike, nan = qc_table(mat, labels, info, template, hz,
                                    header_units=run.header_units.get(name))
         for j, lab in enumerate(labels):
             if j:
                 ds[lab].values[:] = mat[:, j]
         t_end, _ = block_average(mat[:, 0], mat[:, :1], info["avgPer"])
-        run.flags[name] = xr.Dataset({"spike": ((TIME, COLUMN), spike), "nan": ((TIME, COLUMN), nan)},
-                                     coords={TIME: to_datetime64(t_end), COLUMN: list(labels)})
+        flags = {"spike": ((TIME, COLUMN), spike), "nan": ((TIME, COLUMN), nan)}
+        if bad_cols is not None and not np.isnan(bad_cols).all():
+            _, frac = block_average(mat[:, 0], bad_cols, info["avgPer"])
+            flags["gas_diag_frac"] = ((TIME, COLUMN), frac)
+            for key, val in _gas_mask_stability(run, name, mat, labels, counted, hz).items():
+                flags[key] = ((TIME, COLUMN), val)
+        run.flags[name] = xr.Dataset(flags, coords={TIME: to_datetime64(t_end), COLUMN: list(labels)})
     return run
 
 
