@@ -224,11 +224,10 @@ def run(hf: HFFile, cfg, records: Optional[Sequence[int]] = None) -> xr.Dataset:
                     continue
                 xp, yp = prime[a], prime[b]
                 cov[k][i, ih] = float(np.nanmean(xp * yp))
-                if w_index(k) is None:
-                    continue
-                q = quadrant_fraction(xp, yp, holes, w_is=w_index(k))
-                for f in ("F_ej", "F_sw", "F_coh"):
-                    qd[k][f][i, ih] = q[f]
+                if w_index(k) is not None:
+                    q = quadrant_fraction(xp, yp, holes, w_is=w_index(k))
+                    for f in ("F_ej", "F_sw", "F_coh"):
+                        qd[k][f][i, ih] = q[f]
                 if not (np.isfinite(xp).all() and np.isfinite(yp).all()):
                     continue
                 if cf.turner:

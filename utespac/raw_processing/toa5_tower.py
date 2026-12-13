@@ -202,10 +202,14 @@ def level_columns(base_map, height, src_suffix=""):
     return {f"{out}_{h}": f"{src}{src_suffix}" for out, src in base_map.items()}
 
 
-#: CSAT3 diagnostic words that mark a sample carrying no valid wind: the
-#: special-case codes 0xF000, 0xF001 and 0xF03F (61503, the head did not
-#: respond on SDM). The low six bits of any other word are a sample counter.
-SONIC_FAULT_CODES = (61440, 61441, 61503)
+#: CSAT3 diagnostic words that mark a sample carrying no valid wind, the
+#: special cases of the CSAT3 manual Sec 10.4: 61440 lost trigger, 61441 SDM
+#: communications error, 61442 wrong CSAT3 embedded code, 61503 no data
+#: available (also output on an overrun, Sec 8). The no-response case is
+#: "NaN or -99999", masked through :data:`SONIC_SENTINEL`. The low six bits
+#: of any other word are a sample counter. Source:
+#: library/writeups/instrument_specs.md rows C38-C44.
+SONIC_FAULT_CODES = (61440, 61441, 61442, 61503)
 
 #: Value a Campbell logger writes into a sonic field that has no sample.
 SONIC_SENTINEL = -99999.0
