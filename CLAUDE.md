@@ -55,5 +55,5 @@ local for the same reason.
 `siteInfo.toml` and the UTESpac header files. Site discovery,
 `siteInfo.toml` and `PFinfo.json` resolve against `utespac_main.py
 --root`; header files, data files and `output/` against `--data-root`
-(default `UTESPAC_DATA_ROOT`, else the root); `../vac-proc` keeps its
+(default `UTESPAC_DATA_ROOT`, else the root); the sibling data repo keeps its
 sites that way.

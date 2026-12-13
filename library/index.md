@@ -123,7 +123,7 @@ gitignored; project entries are curated into `references.bib`.
 
 ## Wavy-motions / decomposition-method sweep (2026-09-18)
 
-Mirrored from vac-proc's wavelet+MRD scoping and a follow-up Zotero sweep
+Mirrored from the sibling data repo's wavelet+MRD scoping and a follow-up Zotero sweep
 for decomposition/detection methods missing from that gameplan. Rows above:
 Huang1998 (EMD/HHT), Antonia1981 (conditional-sampling review), Grinsted2004,
 Maraun2004, Ge2008 (wavelet coherence/cross-spectrum significance),
