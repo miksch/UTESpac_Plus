@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from utespac.raw_processing.toa5_tower import (FAST_SONIC_MAP, SONIC_SENTINEL,
                                                level_columns, mask_sonic_faults,
@@ -46,6 +47,21 @@ def test_mask_nulls_only_the_faulted_level_on_the_faulted_row():
     pd.testing.assert_frame_equal(out.loc[rows], clean.loc[rows], check_dtype=False)
     pd.testing.assert_frame_equal(out[["CO2", "diag_sonic", "diag_sonic_2"]],
                                   clean[["CO2", "diag_sonic", "diag_sonic_2"]])
+
+
+@pytest.mark.parametrize("word, masked", [(61440, True), (61441, True), (61442, True),
+                                          (61503, True), (63, False)])
+def test_mask_follows_the_manual_fault_codes(word, masked):
+    """Each CSAT3 special-case word masks finite winds; a counter-only word does not."""
+    df = _frame()
+    df.loc[2, "diag_sonic_2"] = word
+    clean = df.copy()
+
+    out, counts = mask_sonic_faults(df, COLUMNS)
+
+    assert counts.get("3.07", 0) == int(masked)
+    assert out.loc[2, LOWER_WIND].isna().all() == masked
+    np.testing.assert_array_equal(out.loc[2, UPPER_WIND], clean.loc[2, UPPER_WIND])
 
 
 def _write_toa5(path, names, index, values):
