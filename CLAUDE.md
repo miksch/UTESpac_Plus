@@ -38,7 +38,8 @@ branches are `<area>/<slug>` off `dev`, the area matching the log
 (`fluxes/`, `raw_processing/`, `meta/`, `docs/`), squash-merged into
 `dev`. Doc-only edits (`library/`, the top-level `.md` files) commit
 straight to `dev` and are pushed in the same step, as in dopli-dev;
-anything under `src/` or `tests/` goes through a branch. Opening a PR,
+anything under `utespac/`, `ec_coherent/` or `tests/` and the root
+entry scripts goes through a branch. Opening a PR,
 merging one and pushing to `main` need the user's go-ahead. `dev` reaches `main`
 as a release merge, not a squash, so `main` keeps each `dev` commit
 underneath. The PR description also carries the BUGFIXES entries.
@@ -54,5 +55,5 @@ local for the same reason.
 `siteInfo.toml` and the UTESpac header files. Site discovery,
 `siteInfo.toml` and `PFinfo.json` resolve against `utespac_main.py
 --root`; header files, data files and `output/` against `--data-root`
-(default `UTESPAC_DATA_ROOT`, else the root); `../vac-proc` keeps its
+(default `UTESPAC_DATA_ROOT`, else the root); the sibling data repo keeps its
 sites that way.

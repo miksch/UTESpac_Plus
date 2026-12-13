@@ -140,7 +140,7 @@ def lumley_invariants(lam: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     lam = np.asarray(lam, dtype=float)
     if lam.shape[-1:] != (3,):
         raise ValueError(f"lam must have trailing shape (3,), got {lam.shape}")
-    l1, l2 =lam[..., 0], lam[..., 1]
+    l1, l2 = lam[..., 0], lam[..., 1]
     eta = np.sqrt((l1 * l1 + l1 * l2 + l2 * l2) / 3.0)
     xi = np.cbrt(-0.5 * l1 * l2 * (l1 + l2))
     return xi, eta

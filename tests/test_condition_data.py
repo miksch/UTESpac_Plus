@@ -269,8 +269,19 @@ def _symmetric(n_zero):
 SOFT = (SKEW_SOFT, KURT_SOFT)
 HARD = (SKEW_HARD, KURT_HARD)
 
-#: Residuals +-1 to below half an ulp: skewness 0.0 and kurtosis 1.0 exact.
+def _moments(x):
+    """Skewness and kurtosis of the linearly detrended series, biased
+    (1/N) estimators."""
+    t = np.arange(x.size, dtype=float)
+    resid = x - np.polyval(np.polyfit(t, x, 1), t)
+    var = np.mean(resid ** 2)
+    return np.mean(resid ** 3) / var ** 1.5, np.mean(resid ** 4) / var ** 2
+
+
+#: Skewness 0 and kurtosis 1 to within the round-off of the fit. The
+#: on-bound cases take the computed moments as the bounds.
 ON_BOUND = np.tile([1.0, -1.0, -1.0, 1.0], 5)
+ON_SKEW, ON_KURT = _moments(ON_BOUND)
 
 
 @pytest.mark.parametrize("x, limits, flagged", [
@@ -295,15 +306,15 @@ ON_BOUND = np.tile([1.0, -1.0, -1.0, 1.0], 5)
     (_from_counts({2: 1, 0: 7, -6: 1}), HARD, False),      # skew -1.984
     (_from_counts({-1: 6, -2: 2, -5: 1}), HARD, True),     # skew -2.024
     # kurtosis at the hard bounds, skewness 0
-    (ON_BOUND, HARD, True),                                # kurt 1.0
+    (ON_BOUND, (SKEW_HARD, (ON_KURT, KURT_HARD[1])), True),  # kurt 1.0
     (_symmetric(1), HARD, False),                          # kurt 1.02
     (_symmetric(349), HARD, False),                        # kurt 7.98
     (_symmetric(351), HARD, True),                         # kurt 8.02
     # a value equal to a bound counts as outside
     (ON_BOUND, ((-1.0, 1.0), (0.0, 2.0)), False),
-    (ON_BOUND, ((0.0, 1.0), (0.0, 2.0)), True),
-    (ON_BOUND, ((-1.0, 0.0), (0.0, 2.0)), True),
-    (ON_BOUND, ((-1.0, 1.0), (0.0, 1.0)), True),
+    (ON_BOUND, ((ON_SKEW, 1.0), (0.0, 2.0)), True),
+    (ON_BOUND, ((-1.0, ON_SKEW), (0.0, 2.0)), True),
+    (ON_BOUND, ((-1.0, 1.0), (0.0, ON_KURT)), True),
     (np.full(18000, 4.0), SOFT, False),            # zero variance
     # skew 1.021 on an offset 1e3: variance 0.81 against a mean square of
     # 1e6 is far above the round-off cut eps * 1e6 = 2.2e-10
