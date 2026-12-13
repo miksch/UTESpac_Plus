@@ -24,11 +24,25 @@ from ..find_eta import find_eta
 from ..nandetrend import nandetrend
 from ..sonic_temperature import air_temperature_perturbation
 from ..stability import psi_h, psi_m
+from ..units import M_CO2
+from .covariance import lag_max_abs_cov
 from .levels import LevelInputs
 from .reference import Md, Mv, ReferenceState
+from .spectral_correction import massman2000_factor
 
 KAPPA = 0.4
 G = 9.81
+
+SPECTRAL_CORRECTIONS = ("off", "massman2000")
+
+# Geometry options a "massman2000" run needs, with the run-config key each
+# one is read from; none has a default [HOUSE].
+_MASSMAN_GEOMETRY = (
+    ("sonic_path_len", "flux.sonicPathLength"),
+    ("irga_path_len", "flux.irgaPathLength"),
+    ("irga_sep_lateral", "flux.irgaSeparationLateral"),
+    ("irga_sep_longitudinal", "flux.irgaSeparationLongitudinal"),
+)
 
 
 @dataclass
@@ -44,6 +58,28 @@ class FluxOptions:
     angle: float = 0.0                  # slope angle [deg]
     downslope_aspect: float = 30.0      # fall-line direction from north [deg]
     stability_source: str = "hoegstroem1988"    # psi_m/psi_h coefficient set
+    lag_search: str = "off"             # "off", "h2o_co2" or "all" (adds fine wire)
+    lag_max_s: float = 2.0              # lag search half-window [s]
+    avg_period_s: float = 1800.0        # averaging period [s]
+    spectral_correction: str = "off"    # "off" or "massman2000"
+    sonic_path_len: Optional[float] = None          # [m] vertical path
+    irga_path_len: Optional[float] = None           # [m]
+    irga_sep_lateral: Optional[float] = None        # [m]
+    irga_sep_longitudinal: Optional[float] = None   # [m]
+
+    def __post_init__(self):
+        if self.spectral_correction not in SPECTRAL_CORRECTIONS:
+            raise ValueError(
+                "spectral_correction must be one of "
+                f"{SPECTRAL_CORRECTIONS}, got {self.spectral_correction!r}")
+        for attr, key in _MASSMAN_GEOMETRY:
+            value = getattr(self, attr)
+            if value is None:
+                if self.spectral_correction == "massman2000":
+                    raise ValueError(
+                        f"spectral_correction 'massman2000' needs {key}")
+            elif value < 0:
+                raise ValueError(f"{key} must not be negative, got {value!r}")
 
 
 @dataclass
@@ -69,11 +105,86 @@ def _corr(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a[mask], b[mask])[0, 1])
 
 
+def _shift(x: np.ndarray, k: int) -> np.ndarray:
+    """*x* advanced by *k* samples, ``y[i] = x[i + k]``, NaN where undefined."""
+    y = np.full(len(x), np.nan)
+    if abs(k) >= len(x):
+        return y
+    if k >= 0:
+        y[:len(x) - k] = x[k:]
+    else:
+        y[-k:] = x[:len(x) + k]
+    return y
+
+
+def _align(w: np.ndarray, c: np.ndarray, fs: float, max_lag_s: float):
+    """Scalar perturbation *c* shifted onto *w* by its covariance-peak lag.
+
+    Returns the aligned series and the lag [s] from
+    :func:`~.covariance.lag_max_abs_cov`; a zero lag returns *c* unchanged.
+    """
+    lag = lag_max_abs_cov(w, c, fs, max_lag_s)
+    k = int(round(lag * fs))
+    return (c if k == 0 else _shift(c, k)), lag
+
+
 def _skew(x: np.ndarray) -> float:
     v = x[~np.isnan(x)]
     if len(v) < 3:
         return np.nan
     return float(scipy_skew(v, bias=False))
+
+
+# Statistics that depend on the IRGA H2O series, by output group: the H2O
+# terms themselves and every WPL variant, whose rhov_ext / rhoc_ext carry
+# H2O' and the H2O-corrected T_air'. Set to NaN when the sample-mode gas
+# diagnostic rejects the H2O of a period (gas_reject_h2o > 0).
+_H2O_DEPENDENT = {
+    "sigma": ("h2o_sigma", "co2_wpl_sigma"),
+    "correlation": ("u_w__w_h2o_corr_pf", "w_h2o__w_theta_v_corr_pf", "w_h2o_corr_pf",
+                    "u_w__w_h2o_wpl_corr_pf", "w_h2o_wpl__w_theta_v_corr_pf",
+                    "w_h2o_wpl_corr_pf", "u_w__w_co2_wpl_corr_pf",
+                    "w_co2_wpl__w_theta_v_corr_pf", "w_co2_wpl_corr_pf"),
+    "eta": ("w_h2o_eta_pf", "w_h2o_wpl_eta_pf", "w_co2_wpl_eta_pf"),
+    "delta_flux": ("w_h2o_delta_flux_pf", "w_h2o_wpl_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
+    "delta_time": ("w_h2o_delta_time_pf", "w_h2o_wpl_delta_time_pf", "w_co2_wpl_delta_time_pf"),
+    "skewness": ("h2o_skew", "h2o_wpl_skew", "co2_wpl_skew"),
+    "scalar_flux_lateral": ("u_h2o_cov_pf", "v_h2o_cov_pf", "u_h2o_wpl_cov_pf",
+                            "v_h2o_wpl_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
+    "transport": ("w_h2o_transport_pf", "w_h2o_wpl_transport_pf", "w_co2_wpl_transport_pf"),
+    "co2_flux": ("w_co2_wpl_cov_pf",),
+}
+
+# Statistics that depend on the IRGA CO2 series, by output group. Set to
+# NaN when the sample-mode gas diagnostic rejects the CO2 of a period
+# (gas_reject_co2 > 0).
+_CO2_DEPENDENT = {
+    "sigma": ("co2_sigma", "co2_wpl_sigma"),
+    "correlation": ("u_w__w_co2_wpl_corr_pf", "w_co2_wpl__w_theta_v_corr_pf", "w_co2_corr_pf",
+                    "w_co2_wpl_corr_pf", "u_w__w_co2_corr_pf", "w_co2__w_theta_v_corr_pf"),
+    "eta": ("w_co2_eta_pf", "w_co2_wpl_eta_pf"),
+    "delta_flux": ("w_co2_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
+    "delta_time": ("w_co2_delta_time_pf", "w_co2_wpl_delta_time_pf"),
+    "skewness": ("co2_skew", "co2_wpl_skew"),
+    "scalar_flux_lateral": ("u_co2_cov_pf", "v_co2_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
+    "transport": ("w_co2_transport_pf", "w_co2_wpl_transport_pf"),
+    "co2_flux": ("co2_mole_fraction",),
+}
+
+
+def _blank_present(r: "PeriodResult", keys: Dict[str, tuple]) -> None:
+    """Set to NaN each value of *keys* (group to names) that *r* holds.
+
+    Values *r* does not hold stay absent, so a level without the gas
+    gains no columns.
+    """
+    for table, names_ in keys.items():
+        vals = r.values.get(table)
+        if vals is None:
+            continue
+        for k in names_:
+            if k in vals:
+                vals[k] = np.nan
 
 
 def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
@@ -246,6 +357,13 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
         fwP = nandetrend(lev.fw[s0:s1], det)
         thFwP = nandetrend(lev.theta_fw[s0:s1], det)
         VthFwP = nandetrend(lev.Vtheta_fw[s0:s1], det)
+        if opts.lag_search == "all":
+            # One lag for the three fine-wire series, found on theta_fw',
+            # searched only in mode "all" [ASSUMED].
+            thFwP, lag_fw = _align(wPF_P, thFwP, opts.scan_freq, opts.lag_max_s)
+            k_fw = int(round(lag_fw * opts.scan_freq))
+            if k_fw:
+                fwP, VthFwP = _shift(fwP, k_fw), _shift(VthFwP, k_fw)
         r.put("sensible_heat", "w_t_fw_cov_raw", np.nanmean(wP * fwP))
         r.put("sensible_heat", "w_t_fw_cov_pf", np.nanmean(wPF_P * fwP))
         r.put("sensible_heat", "w_theta_fw_cov_raw", np.nanmean(wP * thFwP))
@@ -274,6 +392,15 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
     H2Op = rhov_ext = rho_CO2p = rhoc_ext = None
     if lev.h2o is not None:
         H2Op = nandetrend(lev.h2o[s0:s1], det)
+        if opts.lag_search != "off":
+            # Aligned onto wPF' before every product that uses it (Schotanus
+            # T', WPL terms, covariances, SSITC); the stored perturbation
+            # samples are the aligned series. Sigma and means stay on the
+            # unshifted record, except co2_wpl_sigma, whose rho_c is shifted
+            # by the CO2 lag to pair with rhoc_ext (built from aligned H2O')
+            # [ASSUMED].
+            H2Op, lag_h2o = _align(wPF_P, H2Op, opts.scan_freq, opts.lag_max_s)
+            r.put("latent_heat", "lag_h2o", np.nan if (rot or h2of) else lag_h2o)
         rho_v_j = ref.rho_v[jj] if jj < len(ref.rho_v) else np.nan
         rho_d_j = ref.rho_d[jj] if jj < len(ref.rho_d) else np.nan
         T_ref_j = ref.T_K[jj] if jj < len(ref.T_K) else np.nan
@@ -363,6 +490,11 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
         if lev.co2 is not None:
             rho_CO2_seg = lev.co2[s0:s1]                      # mg/m³
             rho_CO2p = nandetrend(rho_CO2_seg, det) / 1e6     # kg/m³
+            k_co2 = 0
+            if opts.lag_search != "off":
+                rho_CO2p, lag_co2 = _align(wPF_P, rho_CO2p, opts.scan_freq, opts.lag_max_s)
+                k_co2 = int(round(lag_co2 * opts.scan_freq))
+                r.put("co2_flux", "lag_co2", np.nan if (rot or co2f) else lag_co2)
             rho_CO2_avg = np.nanmean(rho_CO2_seg) / 1e6       # kg/m³
             evap_flux = r.get("latent_heat", "LE_wpl_pf") / Lv / 1000.0   # WPL wPF'' (kg/m²/s)
 
@@ -379,10 +511,11 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
                 P_seg_kPa = np.full(s1 - s0, ref.P_ref_kPa)
             ppm_CO2 = np.nanmean(rho_CO2_seg * 1000.0 * 8.314
                                  * (lev.theta_son_air[s0:s1] + 273.15)
-                                 / (44.01 * P_seg_kPa * 1e3))
+                                 / (M_CO2 * P_seg_kPa * 1e3))
 
             r.put("sigma", "co2_sigma", np.nanstd(rho_CO2_seg))
-            r.put("sigma", "co2_wpl_sigma", np.nanstd(rho_CO2_seg / 1e6 + rhoc_ext) * 1e6)
+            r.put("sigma", "co2_wpl_sigma",
+                  np.nanstd((_shift(rho_CO2_seg, k_co2) if k_co2 else rho_CO2_seg) / 1e6 + rhoc_ext) * 1e6)
             if tsf or rot:
                 r.blank("sigma", "co2_sigma", "co2_wpl_sigma")
 
@@ -416,8 +549,9 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
             if rot:
                 r.blank("skewness", "u_skew_pf", "v_skew_pf", "w_skew_pf", "theta_v_skew",
                         "h2o_skew", "h2o_wpl_skew", "co2_skew", "co2_wpl_skew")
-                r.blank("scalar_flux_lateral", "u_theta_v_cov_pf", "u_h2o_cov_pf",
-                        "u_h2o_wpl_cov_pf", "u_co2_cov_pf", "u_co2_wpl_cov_pf")
+                r.blank("scalar_flux_lateral", "u_theta_v_cov_pf", "v_theta_v_cov_pf",
+                        "u_h2o_cov_pf", "v_h2o_cov_pf", "u_h2o_wpl_cov_pf", "v_h2o_wpl_cov_pf",
+                        "u_co2_cov_pf", "v_co2_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf")
                 r.blank("transport", "w_h2o_transport_pf", "w_h2o_wpl_transport_pf",
                         "w_co2_transport_pf", "w_co2_wpl_transport_pf")
             else:
@@ -427,10 +561,16 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
                     "h2o_wpl_skew": _skew(H2Op + rhov_ext * 1e3),
                     "co2_skew": _skew(rho_CO2p), "co2_wpl_skew": _skew(rho_CO2p + rhoc_ext)}
                 r.values["scalar_flux_lateral"] = {
-                    "u_theta_v_cov_pf": np.nanmean(uPF_P * ThvP), "u_h2o_cov_pf": np.nanmean(uPF_P * H2Op),
+                    "u_theta_v_cov_pf": np.nanmean(uPF_P * ThvP),
+                    "v_theta_v_cov_pf": np.nanmean(vPF_P * ThvP),
+                    "u_h2o_cov_pf": np.nanmean(uPF_P * H2Op),
+                    "v_h2o_cov_pf": np.nanmean(vPF_P * H2Op),
                     "u_h2o_wpl_cov_pf": np.nanmean(uPF_P * (H2Op + rhov_ext * 1e3)),
+                    "v_h2o_wpl_cov_pf": np.nanmean(vPF_P * (H2Op + rhov_ext * 1e3)),
                     "u_co2_cov_pf": np.nanmean(uPF_P * rho_CO2p),
-                    "u_co2_wpl_cov_pf": np.nanmean(uPF_P * (rho_CO2p + rhoc_ext))}
+                    "v_co2_cov_pf": np.nanmean(vPF_P * rho_CO2p),
+                    "u_co2_wpl_cov_pf": np.nanmean(uPF_P * (rho_CO2p + rhoc_ext)),
+                    "v_co2_wpl_cov_pf": np.nanmean(vPF_P * (rho_CO2p + rhoc_ext))}
                 r.put("transport", "w_h2o_transport_pf", np.nanmean(wPF_P * (H2Op * wPF_P)))
                 r.put("transport", "w_h2o_wpl_transport_pf", np.nanmean(wPF_P * ((H2Op + rhov_ext * 1e3) * wPF_P)))
                 r.put("transport", "w_co2_transport_pf", np.nanmean(wPF_P * (rho_CO2p * wPF_P)))
@@ -455,6 +595,14 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
             r.samples["rhoCO2Prime"] = rho_CO2p * 1e6
             r.samples["rhoCO2extenalPrime"] = rhoc_ext * 1e6
 
+    # ---- sample-mode IRGA gas diagnostic: the statistics of a rejected gas
+    #      go with its fluxes (mean mode carries no gas_mask_qc) ----
+    if lev.gas_mask_qc is not None:
+        if lev.gas_mask_qc["gas_reject_h2o"][jj] > 0:
+            _blank_present(r, _H2O_DEPENDENT)
+        if lev.gas_mask_qc["gas_reject_co2"][jj] > 0:
+            _blank_present(r, _CO2_DEPENDENT)
+
     # ---- H in W m-2 (DECIDE 10): rho cp times the temperature covariance,
     #      with the reference-level rho and cp the group also stores ----
     rho_cp = ((ref.rho[jj] if jj < len(ref.rho) else np.nan)
@@ -465,12 +613,17 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
 
     # ---- SSITC + SS-only quality flags (ForestComplexTerrain) ----
     has_co2 = lev.h2o is not None and lev.co2 is not None
+    # Sample mode: Fc_wpl_pf takes LE_wpl_pf and the H2O-corrected w'T_air'
+    # in its WPL terms, so an H2O rejection also marks Fc bad
+    fc_flag = co2f
+    if lev.gas_mask_qc is not None:
+        fc_flag = co2f or bool(lev.gas_mask_qc["gas_reject_h2o"][jj] > 0)
     (tau_ssitc, tau_ss, H_ssitc, H_ss, LE_ssitc, LE_ss, FC_ssitc, FC_ss) = calc_ssitc_flags(
         wPF_P, uPF_P, vPF_P, ThvP,
         H2Op, rhov_ext,
         rho_CO2p if has_co2 else None, rhoc_ext if has_co2 else None,
         ustar, L_val,
-        rot, tsf, h2of, co2f,
+        rot, tsf, h2of, fc_flag,
         opts.n_sub, lev.height, opts.displacement_height,
         canopy_height=opts.canopy_height,
         use_canopy_itc=opts.use_canopy_itc,
@@ -478,4 +631,84 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
     )
     r.values["flux_qc"] = {"Tau_ssitc": tau_ssitc, "Tau_ss": tau_ss, "H_ssitc": H_ssitc, "H_ss": H_ss,
                            "LE_ssitc": LE_ssitc, "LE_ss": LE_ss, "Fc_ssitc": FC_ssitc, "Fc_ss": FC_ss}
+
+    # ---- Massman (2000) spectral correction factors: stored beside the
+    #      flags, never multiplied into the stored fluxes. Their z/L is
+    #      (z - d)/L, the height the factor's f_x also takes. Each factor
+    #      follows the stored flux it is named for, so a flag that masks
+    #      the flux masks the factor ----
+    if opts.spectral_correction == "massman2000":
+        r.values["flux_qc"].update(_massman_factors(
+            lev, opts, s0, s1,
+            zeta * (lev.height - opts.displacement_height) / lev.height,
+            {"H": r.get("sensible_heat", "H_pf"),
+             "LE": r.get("latent_heat", "LE_wpl_pf"),
+             "Fc": r.get("co2_flux", "Fc_wpl_pf")}, has_co2))
+
+    # ---- sample-mode IRGA gas diagnostic: masked fraction, mask stability ----
+    if lev.gas_mask_qc is not None:
+        for key in ("gas_diag_frac", "gas_mask_rel_h2o", "gas_mask_rel_co2", "gas_reject",
+                    "gas_reject_h2o", "gas_reject_co2"):
+            r.values["flux_qc"][key] = float(lev.gas_mask_qc[key][jj])
     return r
+
+
+def _massman_factors(lev, opts, s0, s1, zeta, fluxes, has_co2):
+    """Massman (2000) spectral correction factors of H, LE and Fc.
+
+    Each factor is that of the leading covariance of its flux: w'Ts' for
+    ``H_pf``, w'h2o' for ``LE_wpl_pf`` and w'co2' for ``Fc_wpl_pf``.
+
+    Parameters
+    ----------
+    lev : LevelInputs
+        The sonic level.
+    opts : FluxOptions
+        Run options with ``spectral_correction == "massman2000"``.
+    s0, s1 : int
+        Sample range of the period.
+    zeta : float
+        Stability ``(z - d)/L`` of the period; NaN where ``L`` is, which
+        includes every rotation- or Ts-flagged period.
+    fluxes : dict of str to float
+        The stored ``H_pf``, ``LE_wpl_pf`` and ``Fc_wpl_pf`` of the
+        period, keyed ``"H"``, ``"LE"`` and ``"Fc"``.
+    has_co2 : bool
+        Whether the level carries CO2 next to H2O.
+
+    Returns
+    -------
+    dict
+        ``scf_H``, plus ``scf_LE`` where the level has H2O and
+        ``scf_Fc`` where it has CO2; NaN where the stored flux is NaN,
+        where z/L is undefined or where ``U`` is not positive.
+    """
+    keys = ["H"] + (["LE"] if lev.h2o is not None else []) \
+        + (["Fc"] if has_co2 else [])
+    out = {f"scf_{k}": np.nan for k in keys}
+    # U is the rotated mean along-wind speed, as for dissipation; z_eff is
+    # z - d, the height zeta also uses (Massman 2000 takes one z for both).
+    # tau_sensor stays at 0 (fast open-path) and the anti-noise filter off
+    # [ASSUMED].
+    common = dict(U=float(np.nanmean(lev.u_pf[s0:s1])),
+                  z_eff=lev.height - opts.displacement_height,
+                  zeta=zeta, fs=opts.scan_freq,
+                  avg_period_s=opts.avg_period_s, detrend=opts.detrend)
+    # Sonic temperature is line-averaged on the sonic path, with no
+    # separation from w [ASSUMED].
+    geometry = {"H": dict(path_len_sonic=opts.sonic_path_len,
+                          path_len_scalar=opts.sonic_path_len)}
+    # The separations are taken as wind-direction independent, the same
+    # for every period, and one geometry serves every sonic level
+    # [ASSUMED]. The longitudinal term is kept whether or not lagSearch
+    # shifted the gas series [ASSUMED].
+    irga = dict(path_len_sonic=opts.sonic_path_len,
+                path_len_scalar=opts.irga_path_len,
+                sep_lateral=opts.irga_sep_lateral,
+                sep_longitudinal=opts.irga_sep_longitudinal)
+    geometry["LE"] = geometry["Fc"] = irga
+    for k in keys:
+        if not np.isnan(fluxes[k]):
+            out[f"scf_{k}"] = float(
+                massman2000_factor(**common, **geometry[k]))
+    return out

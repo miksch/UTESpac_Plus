@@ -17,7 +17,7 @@ import numpy as np
 
 from ..averaging import block_average
 from ..get_virtual_pot_temp import get_virtual_pot_temp
-from ..model import CO2_FIELDS, COMPONENT, H2O_FIELDS, HEIGHT, Run, Sensor
+from ..model import CO2_FIELDS, COLUMN, COMPONENT, H2O_FIELDS, HEIGHT, Run, Sensor
 from ..rh_to_spec_hum import rh_to_spec_hum
 from ..site_config import sonic_for
 from .. import units
@@ -68,6 +68,8 @@ class LevelInputs:
     h2o_sensor_index: Optional[int] = None    # column in the raw rhov arrays (None: not carried)
     co2: Optional[np.ndarray] = None          # [mg/m³]
     co2_sensor_index: Optional[int] = None
+    gas_diag_frac: Optional[np.ndarray] = None   # per period, sample-mode gas diagnostic only
+    gas_mask_qc: Optional[dict] = None           # per period, sample-mode gas diagnostic only
     # level pressure (per period / per sample)
     P_kPa: Optional[np.ndarray] = None
     P_raw_hf: Optional[np.ndarray] = None
@@ -99,6 +101,68 @@ def _flags(run: Run, sensor: Sensor, N: int) -> np.ndarray:
     return run.flag(sensor, "nan", N) | run.flag(sensor, "spike", N)
 
 
+def _gas_diag_flag(run: Run, height: float, N: int,
+                   diag_cfg) -> Tuple[np.ndarray, np.ndarray, Optional[dict]]:
+    """Per-period IRGA gas diagnostic flags of one height, per gas.
+
+    ``gasDiagnosticMode = "mean"`` flags a period whose mean diagnostic
+    word reaches ``meanGasDiagnosticLimit``, for both gases alike.
+    ``"sample"`` flags a period whose fraction of masked samples
+    (``run.flags[<table>]["gas_diag_frac"]``, written by
+    :func:`utespac.stages.condition`) exceeds ``maxGasDiagnosticPercent``
+    (fraction gate, shared by both gases). It also flags the H2O of a
+    period whose H2O covariance changes by more than
+    ``gasMaskStabilityLimit`` when the mask is widened
+    (``gas_mask_unstable_h2o``), and the CO2 of a period whose CO2
+    covariance does (``gas_mask_unstable_co2``; stability gate, per gas).
+    Sample mode has no mean-word test; the period-mean signal test of
+    :func:`build_level` still applies.
+
+    Returns
+    -------
+    flag_h2o, flag_co2 : ndarray of bool
+        ``(N,)`` each.
+    qc : dict of str to ndarray, or None
+        Sample mode only: ``gas_diag_frac``, ``gas_mask_rel_h2o``,
+        ``gas_mask_rel_co2`` (``(N,)`` float) and the rejection codes
+        ``gas_reject_h2o``, ``gas_reject_co2`` and ``gas_reject``, each 0
+        for a kept period, 1 rejected by the fraction gate, 2 by the
+        stability gate, 3 by both. ``gas_reject_h2o`` and
+        ``gas_reject_co2`` count the stability gate of their own gas,
+        ``gas_reject`` that of either gas. None in mean mode or without an
+        ``irgaGasDiag`` column.
+    """
+    sd = run.sensors.at("irgaGasDiag", height)
+    if diag_cfg.get("gasDiagnosticMode", "mean") != "sample":
+        flag = _threshold_flag(run, sd, N, diag_cfg.get("meanGasDiagnosticLimit"),
+                               np.greater_equal)
+        return flag, flag, None
+    flag = np.zeros(N, dtype=bool)
+    ds = run.flags.get(sd.table) if sd is not None else None
+    if ds is None or "gas_diag_frac" not in ds or sd.column not in list(ds[COLUMN].values):
+        return flag, flag, None
+    j = list(ds[COLUMN].values).index(sd.column)
+
+    def per_period(key):
+        out = np.full(N, np.nan)
+        if key in ds:
+            col = ds[key].values[:, j]
+            out[:min(N, len(col))] = col[:N]
+        return out
+
+    qc = {k: per_period(k) for k in ("gas_diag_frac", "gas_mask_rel_h2o", "gas_mask_rel_co2")}
+    frac = qc["gas_diag_frac"]
+    ok = ~np.isnan(frac)
+    by_frac = np.zeros(N, dtype=bool)
+    by_frac[ok] = frac[ok] * 100.0 > diag_cfg.get("maxGasDiagnosticPercent", 1.0)
+    stab_h2o = per_period("gas_mask_unstable_h2o") == 1.0
+    stab_co2 = per_period("gas_mask_unstable_co2") == 1.0
+    qc["gas_reject_h2o"] = by_frac.astype(float) + 2.0 * stab_h2o
+    qc["gas_reject_co2"] = by_frac.astype(float) + 2.0 * stab_co2
+    qc["gas_reject"] = by_frac.astype(float) + 2.0 * (stab_h2o | stab_co2)
+    return by_frac | stab_h2o, by_frac | stab_co2, qc
+
+
 def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str) -> LevelInputs:
     """Assemble the ``ii``-th sonic level (see module docstring)."""
     info = run.site
@@ -115,7 +179,9 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
     nan_series = np.full(n, np.nan)
     scan_hz = float(run.tables[su.table].attrs.get("scan_hz", 20.0))
 
-    u_raw, v_raw, w_raw = run.hf(su), run.hf(sv), run.hf(sw)
+    # Every supported logger writes m s-1: an undeclared wind is read as is.
+    u_raw, v_raw, w_raw = (units.convert(run.hf(s), s.units, "wind", sensor=s, warn=False)
+                           for s in (su, sv, sw))
 
     # ---- flags ----
     unrot_flag = _flags(run, sw, N)
@@ -200,7 +266,8 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
                     level_height = _hh
                     break
         vt_slow, r_slow, rho_moist_slow, rho_dry_slow, rho_H2O_slow = get_virtual_pot_temp(
-            ref.altitude, level_height - ref.z_ref, T1, RH1, P_slow, use_p_elevation=False)
+            ref.altitude, level_height - ref.z_ref, T1, RH1, P_slow, use_p_elevation=False,
+            T_unit="K", P_unit="kPa")
 
         def _avg30(arr):
             _, m = block_average(ts1, arr, avg_per)
@@ -248,10 +315,12 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
     fw_flag = np.zeros(N, dtype=bool)
     sfw = run.sensors.at("fw", height)
     if sfw is not None:
-        fw = run.hf(sfw).copy()
+        fw = units.convert(run.hf(sfw), sfw.units, "temperature", sensor=sfw)
         fw_flag = _flags(run, sfw, N)
         theta_fw = fw + GAMMA_DRY * (height - ref.z_ref)
-        Vtheta_fw = theta_fw * (1.0 + 0.61 * q_fast_local)      # MATLAB fluxes.m:566
+        # theta_v = theta (1 + 0.61 q) in kelvin; MATLAB fluxes.m:566 applied
+        # the factor to the Celsius value.
+        Vtheta_fw = (theta_fw + 273.15) * (1.0 + 0.61 * q_fast_local) - 273.15
 
     # ---- H2O at this height ----
     # Resolved per height, not per run: a tower may carry an EC150-style
@@ -263,16 +332,17 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
     h2o_is_kh2o = False
     h2o_si = None
     h2o_levels = run.sensors.heights_of(H2O_FIELDS)
+    gas_flag_h2o, gas_flag_co2, gas_mask_qc = _gas_diag_flag(run, height, N, diag_cfg)
+    gas_diag_frac = gas_mask_qc["gas_diag_frac"] if gas_mask_qc is not None else None
     if (s := run.sensors.at("irgaH2O", height)) is not None:
         h2o = units.convert(run.hf(s), s.units, "h2o_density", sensor=s)
         h2o_flag = (_flags(run, s, N)
                     | _threshold_flag(run, run.sensors.at("irgaH2OsigStrength", height), N,
                                       diag_cfg.get("H2OminSignal"), np.less_equal)
-                    | _threshold_flag(run, run.sensors.at("irgaGasDiag", height), N,
-                                      diag_cfg.get("meanGasDiagnosticLimit"), np.greater_equal))
+                    | gas_flag_h2o)
         h2o_si = h2o_levels.index(height)
     elif (s := run.sensors.at("LiH2O", height)) is not None:
-        h2o = run.hf(s) * 0.018          # mmol/m³ -> g/m³
+        h2o = units.convert(run.hf(s), s.units, "h2o_density", sensor=s)
         # LI-7500 diagnostic decreases with problems: full strength is 255,
         # ≤ meanLiGasDiagnosticLimit is bad (MATLAB fluxes.m:610 zeroes the
         # flag where diag > limit).
@@ -295,11 +365,10 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
         co2_flag = (_flags(run, s, N)
                     | _threshold_flag(run, run.sensors.at("irgaCO2sigStrength", height), N,
                                       diag_cfg.get("CO2minSignal"), np.less_equal)
-                    | _threshold_flag(run, run.sensors.at("irgaGasDiag", height), N,
-                                      diag_cfg.get("meanGasDiagnosticLimit"), np.greater_equal))
+                    | gas_flag_co2)
         co2_si = co2_levels.index(height)
     elif h2o is not None and (s := run.sensors.at("LiCO2", height)) is not None:
-        co2 = run.hf(s) * 44.0           # mmol/m³ -> mg/m³
+        co2 = units.convert(run.hf(s), s.units, "co2_density", sensor=s)
         co2_flag = (_flags(run, s, N)
                     | _threshold_flag(run, run.sensors.at("LiGasDiag", height), N,
                                       diag_cfg.get("meanLiGasDiagnosticLimit"), np.less_equal))
@@ -332,7 +401,8 @@ def build_level(run: Run, ii: int, ref: ReferenceState, N: int, slope_axis: str)
         unrot_flag, rot_flag, Ts_flag, fw_flag, h2o_flag, co2_flag,
         fw=fw, theta_fw=theta_fw, Vtheta_fw=Vtheta_fw,
         h2o=h2o, h2o_is_kh2o=h2o_is_kh2o, h2o_sensor_index=h2o_si,
-        co2=co2, co2_sensor_index=co2_si,
+        co2=co2, co2_sensor_index=co2_si, gas_diag_frac=gas_diag_frac,
+        gas_mask_qc=gas_mask_qc,
         P_kPa=P_kPa_lev, P_raw_hf=P_raw_hf_lev, P_t_hf=P_t_hf_lev,
         q_fast_local=q_fast_local, virtual_theta_avg=virtual_theta_avg,
         direction_avg=direction_avg,

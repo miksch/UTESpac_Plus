@@ -9,7 +9,7 @@ from utespac.run_config import RunConfig, QCConfig, PFConfig, FluxConfig
 
 
 # The legacy info dict utespac_main.py carried before step 2 of the
-# migration (values as committed in f020dcc), minus rootFolder.
+# migration (values as committed in f020dcc), minus rootFolder and dataFolder.
 LEGACY_INFO = {
     "UTESpacVersion": "5.0-Python",
     "avgPer": 30,
@@ -20,10 +20,20 @@ LEGACY_INFO = {
     "detrendingFormat": "linear",
     "PF": {"globalCalculation": "global", "recalculateGlobalCoefficients": True,
            "avgPer": 30, "globalCalcMaxWind": 20, "globalCalcMinWind": 0.5,
-           "globalCalcMinWindByHeight": {}},
+           "globalCalcMinWindByHeight": {}, "globalCalcMinPeriods": 30,
+           "globalCalcMinDirSpan": 90.0, "globalCalcSampleAction": "warn"},
     "qRef": 12,
     "stabilitySource": "hoegstroem1988",
-    "spikeTest": {"maxRuns": 20, "windowSizeFraction": 1, "maxConsecutiveOutliers": 10,
+    "lagSearch": "off",
+    "lagMax": 2.0,
+    "spectralCorrection": "off",
+    "sonicPathLength": None,
+    "irgaPathLength": None,
+    "irgaSeparationLateral": None,
+    "irgaSeparationLongitudinal": None,
+    "spikeTest": {"method": "sigma", "madThreshold": 7.0,
+                  "maxRuns": 20, "windowSizeFraction": 1,
+                  "maxConsecutiveOutliers": 10,
                   "maxPercent": 2,
                   "spikeDef": {"u": 3.5, "v": 3.5, "w": 5.0, "Tson": 3.5, "fw": 3.5,
                                "irgaCO2": 3.5, "irgaH2O": 3.5, "KH2O": 3.5, "cup": 3.5,
@@ -40,7 +50,11 @@ LEGACY_INFO = {
     "windDirectionTest": {"envelopeSize": 20},
     "nanTest": {"maxPercent": 55},
     "diagnosticTest": {"H2OminSignal": 0.7, "CO2minSignal": 0.7, "meanGasDiagnosticLimit": 0.1,
-                       "meanSonicDiagnosticLimit": 50, "meanLiGasDiagnosticLimit": 220},
+                       "meanSonicDiagnosticLimit": 50, "meanLiGasDiagnosticLimit": 220,
+                       "gasDiagnosticMode": "mean", "maxGasDiagnosticPercent": 1.0,
+                       "minSampleSignal": 0.7, "sampleSignalMargin": 0.022,
+                       "gasMaskPadSeconds": 0.6, "gasMaskStabilityBuffer": 10.0,
+                       "gasMaskStabilityLimit": 0.05},
 }
 
 
@@ -56,7 +70,22 @@ def test_to_info_reproduces_legacy_defaults(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)           # no cwd config/ overrides
     info = RunConfig.from_config(rootFolder="data").to_info()
     assert info.pop("rootFolder") == "data"
+    assert info.pop("dataFolder") == "data"
     assert info == LEGACY_INFO
+
+
+@pytest.mark.parametrize("changes, data_root", [({}, "r"), ({"dataFolder": "d"}, "d")])
+def test_data_folder_defaults_to_root_folder(tmp_path, monkeypatch, changes, data_root):
+    monkeypatch.chdir(tmp_path)
+    c = RunConfig.from_config(rootFolder="r").with_(**changes)
+    assert c.rootFolder == "r" and c.data_root == data_root
+    info = c.to_info()
+    assert (info["rootFolder"], info["dataFolder"]) == ("r", data_root)
+
+
+def test_with_rejects_unknown_keys():
+    with pytest.raises(ValueError, match="unknown run config parameter.*dataRoot"):
+        RunConfig(rootFolder="r").with_(dataRoot="d")
 
 
 def test_dataclass_defaults_match_tomls(tmp_path, monkeypatch):
@@ -89,12 +118,56 @@ def test_unknown_keys_raise(tmp_path, monkeypatch):
         PFConfig.from_config(maxWind=5)
     with pytest.raises(ValueError, match="globalCalculation"):
         PFConfig.from_config(globalCalculation="planar")
+    assert PFConfig.from_config(
+        globalCalcSampleAction="nan").globalCalcSampleAction == "nan"
+    msg = "pf.globalCalcSampleAction must be 'warn' or 'nan', got 'drop'"
+    with pytest.raises(ValueError, match=msg):
+        PFConfig.from_config(globalCalcSampleAction="drop")
     with pytest.raises(ValueError, match="detrendingFormat"):
         FluxConfig.from_config(detrendingFormat="quadratic")
     with pytest.raises(ValueError, match="stabilitySource"):
         FluxConfig.from_config(stabilitySource="kansas1968")
+    with pytest.raises(ValueError,
+                       match="lagSearch must be 'off', 'h2o_co2' or 'all'"):
+        FluxConfig.from_config(lagSearch="sometimes")
+    assert FluxConfig.from_config(lagSearch="all").lagSearch == "all"
+    assert FluxConfig.from_config(lagSearch="h2o_co2").lagSearch == "h2o_co2"
     with pytest.raises(ValueError):
         RunConfig().to_info()                  # rootFolder unset
+
+
+# Arbitrary round geometry [m]; not the dimensions of any instrument.
+_GEOMETRY = {"sonicPathLength": 0.1, "irgaPathLength": 0.2,
+             "irgaSeparationLateral": 0.3, "irgaSeparationLongitudinal": 0.4}
+
+
+@pytest.mark.parametrize("missing", sorted(_GEOMETRY))
+def test_massman2000_requires_each_geometry_key(tmp_path, monkeypatch,
+                                                missing):
+    monkeypatch.chdir(tmp_path)
+    geometry = {k: v for k, v in _GEOMETRY.items() if k != missing}
+    with pytest.raises(ValueError, match=f"needs flux.{missing}$"):
+        FluxConfig.from_config(spectralCorrection="massman2000", **geometry)
+
+
+@pytest.mark.parametrize("mode", ["off", "massman2000"])
+@pytest.mark.parametrize("key", sorted(_GEOMETRY))
+def test_negative_geometry_key_is_refused(tmp_path, monkeypatch, key, mode):
+    monkeypatch.chdir(tmp_path)
+    zero = FluxConfig.from_config(spectralCorrection=mode,
+                                  **{**_GEOMETRY, key: 0.0})
+    assert getattr(zero, key) == 0.0
+    with pytest.raises(ValueError, match=f"flux.{key} must not be negative"):
+        FluxConfig.from_config(spectralCorrection=mode,
+                               **{**_GEOMETRY, key: -0.1})
+
+
+@pytest.mark.parametrize("mode", ["massman", "on"])
+def test_unknown_spectral_correction_is_refused(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="spectralCorrection must be 'off' "
+                                         "or 'massman2000'"):
+        FluxConfig.from_config(spectralCorrection=mode)
 
 
 def test_cwd_override_and_partial_file(tmp_path, monkeypatch):
@@ -110,6 +183,23 @@ def test_cwd_override_and_partial_file(tmp_path, monkeypatch):
     assert c.qc.nanMaxPercent == 40
     info = c.to_info()
     assert info["spikeTest"]["spikeDef"]["w"] == 4.0 and info["nanTest"]["maxPercent"] == 40
+
+
+def test_gas_diagnostic_mode_round_trip(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "qc.toml").write_text(
+        '[diagnosticTest]\ngasDiagnosticMode = "sample"\nmaxGasDiagnosticPercent = 0.5\n')
+    c = RunConfig.from_config(rootFolder="r")
+    assert c.qc.diagnosticTest.gasDiagnosticMode == "sample"
+    assert c.qc.diagnosticTest.maxGasDiagnosticPercent == 0.5
+    assert c.qc.diagnosticTest.meanGasDiagnosticLimit == 0.1          # partial section
+    diag = c.to_info()["diagnosticTest"]
+    assert diag["gasDiagnosticMode"] == "sample" and diag["maxGasDiagnosticPercent"] == 0.5
+    assert QCConfig.from_config({"diagnosticTest": diag}).diagnosticTest == c.qc.diagnosticTest
+    (tmp_path / "config" / "qc.toml").write_text('[diagnosticTest]\ngasDiagnosticMode = "any"\n')
+    with pytest.raises(ValueError, match="gasDiagnosticMode must be 'mean' or 'sample'"):
+        RunConfig.from_config(rootFolder="r")
 
 
 def test_explicit_file_and_dict(tmp_path, monkeypatch):

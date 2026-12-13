@@ -1,9 +1,14 @@
 """ec_coherent.ramps: MHAT transform, wavelet variance, duration scale, zero-crossing detection."""
 
+import inspect
+import warnings
+
 import numpy as np
 import pytest
+import xarray as xr
 
 from ec_coherent import ECConfig, io as ecio, ramps
+from ec_coherent import preprocess as pp
 from ec_coherent.cli import run_file
 from ec_helpers import make_hf
 
@@ -272,3 +277,370 @@ def test_module_run_writes_the_ramps_group(tmp_path):
     with pytest.raises(ValueError):
         run_file(path, ECConfig.from_config(modules=("ramps",),
                                             ramps={"a_max_s": 100.0, "sr_alpha_mode": "bogus"}))
+
+
+# ---------------------------------------------------------------- Thomas & Foken 2005 detector
+
+TF_FS = 2.0
+TF_T = np.arange(0.0, 1800.0, 1.0 / TF_FS)
+TF05_GRID = ramps.tf_duration_grid(8.0, 140.0, 0.5)        # TF05 p. 97 grid
+TF05_RAMP_GAPS = np.array([60, 340, 110, 280, 70, 112])     # gaps spanning 60-340 s, TF05 p. 100
+
+
+def _tf_prepared(x, grid):
+    pad = ramps.tf_pad_width(TF_FS, grid.max())
+    return ramps.bior_lowpass(np.pad(ramps.tf_normalise(x), pad)), pad
+
+
+def test_tf2005_triple_sine_matches_table3():
+    x = sum(np.sin(2 * np.pi * TF_T / p) for p in (10.0, 60.0, 230.0))
+    xf, pad = _tf_prepared(x, TF05_GRID)
+    W = ramps.tf_wavelet_variance(xf, TF_FS, TF05_GRID, pad)
+    D_e, maxima = ramps.tf_event_duration(W, TF05_GRID)
+    # TF05 Table 3 targets; tolerances are the reported precision of the published values
+    assert D_e == pytest.approx(30.5, abs=1.0)
+    assert maxima.size == 2
+    assert maxima[1] == pytest.approx(118.0, abs=4.0)
+    events = ramps.tf_crossings(xf, TF_FS, -1, D_e, pad)
+    T_x, sigma = ramps.tf_spacing_stats(events)
+    assert events.size == 30
+    assert T_x == pytest.approx(59.9, abs=0.5)
+    assert sigma == pytest.approx(1.7, abs=0.5)
+
+
+def test_tf2005_seven_ramps_detected_at_the_drops():
+    starts = 64.0 + np.concatenate([[0.0], np.cumsum(TF05_RAMP_GAPS + 100.0)])
+    x = np.zeros_like(TF_T)
+    for s0 in starts:
+        m = (TF_T >= s0) & (TF_T < s0 + 100.0)
+        x[m] = (TF_T[m] - s0) / 100.0
+    drops = starts + 100.0
+    xf, pad = _tf_prepared(x, TF05_GRID)
+    D_e, _ = ramps.tf_event_duration(ramps.tf_wavelet_variance(xf, TF_FS, TF05_GRID, pad), TF05_GRID)
+    # TF05 Table 3: D_e ~ 100 s for 100 s ramps, T_x = mean gap + ramp length = 262 s
+    assert D_e == pytest.approx(99.5, abs=6.0)
+    events = ramps.tf_crossings(xf, TF_FS, -1, D_e, pad)
+    assert events.size == 7
+    assert np.all(np.abs(events - drops) < 20.0)           # within a fifth of the ramp length
+    assert ramps.tf_spacing_stats(events)[0] == pytest.approx(262.0, abs=5.0)
+
+
+@pytest.mark.parametrize("r, sign", [(0.4, -1), (-0.4, +1)])
+def test_tf2005_table2_sign_selects_the_crossing_direction(r, sign):
+    assert ramps.tf_crossing_sign(r) == sign
+    t = np.arange(0.0, 60.0, 0.5)
+    step_down = np.where(t < 30.0, 1.0, -1.0)
+    found = ramps.tf_crossings(step_down, TF_FS, sign, 10.0)
+    if sign < 0:
+        assert found.size == 1 and found[0] == pytest.approx(30.0, abs=0.5)   # one sample
+    else:
+        assert np.all(np.abs(found - 30.0) > 5.0)
+
+
+def test_tf2005_block_average_20_to_2_hz():
+    x = np.arange(65536, dtype=float)
+    y = ramps.block_average(x, 20.0, 2.0)
+    assert y.size == 6553
+    assert y[0] == pytest.approx(4.5)
+    assert y[-1] == pytest.approx(np.mean(x[65520:65530]))
+    with pytest.raises(ValueError, match="positive integer"):
+        ramps.block_average(x, 20.0, 3.0)
+
+
+def test_tf2005_conditional_average_of_exact_ramp_and_flux_split():
+    D_e = 40.0
+    t = np.arange(0.0, 2000.0, 1.0 / TF_FS)
+    times = np.arange(100.0, 1900.0, 2 * D_e + 17.0)
+    x = np.zeros_like(t)
+    for ti in times:
+        m = (t >= ti - D_e) & (t < ti)
+        x[m] = (t[m] - (ti - D_e)) / D_e
+    binned, fine, n_used = ramps.tf_conditional_average(x, TF_FS, times, D_e)
+    assert n_used == times.size
+    lag = ramps.tf_lag_grid()
+    expected = np.where(lag < 0, lag + 1.0, 0.0)            # planted ramp over [-D_e, 0], zero after
+    away = np.abs(lag * D_e) > 1.0 / TF_FS                  # interpolation across the drop
+    np.testing.assert_allclose(fine[away], expected[away], atol=0.02)   # 0.02 of the ramp height
+    np.testing.assert_allclose(binned[:11], np.linspace(1 / 24, 21 / 24, 11), atol=0.02)
+    f = ramps.tf_flux_split(x, 0.5 * x, TF_FS, times, D_e)
+    assert f["F_cs"] == pytest.approx(f["F_ej"] + f["F_sw"], abs=1e-12)   # Z11 eq. 3 identity
+    # closed form: F_ej = (1 / 2) 0.5 int_0^1 s^2 ds = 1/12, F_sw = 0; 2e-3 covers the lag
+    # points within one sample of the drop
+    assert f["F_ej"] == pytest.approx(1.0 / 12.0, abs=2e-3)
+    assert f["F_sw"] == pytest.approx(0.0, abs=2e-3)
+
+
+@pytest.mark.parametrize("with_q", [True, False])
+def test_detect_tf2005_on_a_20_hz_record(with_q):
+    rng = np.random.default_rng(1)
+    n = 65536
+    t = np.arange(n) / 20.0
+    T = np.sin(2 * np.pi * t / 60.0) + 0.3 * rng.normal(size=n)
+    w = 0.5 * np.sin(2 * np.pi * t / 60.0) + rng.normal(size=n)
+    q = T + rng.normal(size=n) if with_q else None
+    ev = ramps.detect_tf2005(T, w, 20.0, others={"rho_h2o": q},
+                             pairs={"wTs": ("w_pf", "ts"), "wq": ("w_pf", "rho_h2o")})
+    assert ev.r_Tw > 0 and ev.sign == -1
+    assert ev.D_e == pytest.approx(30.0, rel=0.15)          # half the planted 60 s period
+    assert ev.n > 40
+    f = ev.flux["wTs"]
+    assert f["F_cs"] == pytest.approx(f["F_ej"] + f["F_sw"], abs=1e-12)
+    assert ev.f_tc == pytest.approx(ev.n * ev.D_e / ev.length_s)
+    assert np.isfinite(ev.comp["rho_h2o"]).all() == with_q
+    assert np.isfinite(ev.flux["wq"]["F_cs"]) == with_q
+
+
+TF_REC = 36000                       # samples in one 1800 s record at 20 Hz
+
+
+def _tf_sine(fs=20.0, seed=1):
+    """In-phase 60 s sine in ts and w over one 1800 s record at *fs*."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(round(1800.0 * fs))) / fs
+    s = np.sin(2 * np.pi * t / 60.0)
+    return (20.0 + s + 0.3 * rng.normal(size=t.size),
+            0.5 * s + rng.normal(size=t.size))
+
+
+def _tf_plant(directory, fs, cells, heights=(3.0,), n_records=2):
+    """HF file whose ts and w_pf carry *cells*, {(record, height): (ts, w)}.
+
+    A None series keeps the synthetic one of ``make_hf``. Returns the path
+    and the planted series as stored (float32 cast back to float).
+    """
+    src, _ = make_hf(directory / "src.nc", fs=fs, window_s=1800.0,
+                     n_records=n_records, heights=heights)
+    ds = xr.open_dataset(src).load()
+    n = int(round(1800.0 * fs))
+    ts, w = ds["ts"].values.copy(), ds["w_pf"].values.copy()
+    stored = {}
+    for (i, ih), (a, b) in cells.items():
+        sl = slice(i * n, (i + 1) * n)
+        if a is not None:
+            ts[sl, ih] = a
+        if b is not None:
+            w[sl, ih] = b
+        stored[(i, ih)] = (ts[sl, ih].astype(float), w[sl, ih].astype(float))
+    ds["ts"] = (("time", "height"), ts)
+    ds["w_pf"] = (("time", "height"), w)
+    path = directory / "SYN_hf_GPF_ConstDet_2024_06_01.nc"
+    ms = "milliseconds since 1970-01-01 00:00:00"
+    ds.to_netcdf(path, engine="netcdf4",
+                 encoding={"time": {"units": ms}, "record": {"units": ms}})
+    return str(path), stored
+
+
+def _tf_run(path, **ramps_cfg):
+    cfg = ECConfig.from_config(
+        modules=("ramps",),
+        ramps={"signals": ("ts",), "sr_signals": (), "a_max_s": 100.0,
+               **ramps_cfg})
+    return ecio.read_group(run_file(path, cfg), "ramps")
+
+
+@pytest.fixture(scope="module")
+def tf_sine_path(tmp_path_factory):
+    """Record 0 carries the 60 s sine of :func:`_tf_sine`, record 1 flat w."""
+    cells = {(0, 0): _tf_sine(), (1, 0): (None, np.zeros(TF_REC))}
+    path, _ = _tf_plant(tmp_path_factory.mktemp("tf_sine"), 20.0, cells)
+    return path
+
+
+def test_run_tf2005_off_leaves_the_ramps_group_unchanged(tf_sine_path):
+    path = tf_sine_path
+    off, on = _tf_run(path), _tf_run(path, tf2005=True)
+    tf_vars = {k for k in on.data_vars if k.startswith("tf_")}
+    assert not any(k.startswith("tf_") for k in off.data_vars)
+    assert not any(k.startswith("tf2005") for k in off.attrs)
+    assert set(off.data_vars) == set(on.data_vars) - tf_vars
+    for k in off.data_vars:
+        np.testing.assert_array_equal(off[k].values, on[k].values)
+
+
+def test_run_tf2005_on_recovers_the_planted_sine(tf_sine_path):
+    ds = _tf_run(tf_sine_path, tf2005=True)
+    sine, flat = ds.isel(record=0, height=0), ds.isel(record=1, height=0)
+    assert "Thomas and Foken (2005)" in ds.attrs["tf2005_method"]
+    # TF05 Table 2, daytime: positive r, crossings from + to -
+    assert float(sine["tf_r_Tw"]) > 0 and float(sine["tf_sign"]) == -1
+    # half the 60 s period, within one 1 s step of the duration grid
+    assert float(sine["tf_D_e"]) == pytest.approx(30.0, abs=1.0)
+    # 30 planted periods in 1800 s, one crossing each; the edge may cost one
+    assert abs(float(sine["tf_n_events"]) - 30.0) <= 1.0
+    # TF05 Table 3 recovers T_x = 59.9 s for a 60 s sine; 5 % fails a 10 %
+    # change
+    assert float(sine["tf_mean_spacing"]) == pytest.approx(60.0, rel=0.05)
+    # L is exactly 1800 s (3600 samples at 2 Hz): the same float64 product,
+    # so only rounding separates the two
+    assert float(sine["tf_f_tc"]) == pytest.approx(
+        float(sine["tf_n_events"]) * float(sine["tf_D_e"]) / 1800.0,
+        rel=1e-12)
+    # Z11 eq. 3 identity on terms of order one in sigma units: float64
+    # rounding only
+    assert float(sine["tf_F_cs_wTs"]) == pytest.approx(
+        float(sine["tf_F_ej_wTs"]) + float(sine["tf_F_sw_wTs"]), abs=1e-9)
+    assert float(sine["tf_F_tot_wTs"]) > 0              # in-phase w and ts
+    for k in (v for v in ds.data_vars if v.startswith("tf_")):
+        assert np.isfinite(float(sine[k])), k
+        # flat w: the detector returns nothing
+        assert np.isnan(float(flat[k])), k
+
+
+def _tf_saw(t, period, rise=0.8):
+    """Sawtooth in [0, 1]: rise over *rise* of the period, then a fast drop."""
+    ph = (t % period) / period
+    return np.where(ph < rise, ph / rise, (1.0 - ph) / (1.0 - rise))
+
+
+def _tf_expected(ts, w, fs=20.0):
+    """``tf_`` record scalars of a direct :func:`ramps.detect_tf2005` call."""
+    ev = ramps.detect_tf2005(ts, w, fs)
+    f = ev.flux["wTs"]
+    return {"tf_D_e": ev.D_e, "tf_n_events": ev.n, "tf_mean_spacing": ev.T_x,
+            "tf_sigma_Tx": ev.sigma_Tx, "tf_f_tc": ev.f_tc, "tf_r_Tw": ev.r_Tw,
+            "tf_sign": ev.sign, "tf_F_cs_wTs": f["F_cs"],
+            "tf_F_ej_wTs": f["F_ej"], "tf_F_sw_wTs": f["F_sw"],
+            "tf_F_tot_wTs": f["F_tot"]}
+
+
+@pytest.fixture(scope="module")
+def tf_planted(tmp_path_factory):
+    """Three records at two heights, run with ``tf2005`` on.
+
+    Record 0 carries ramps of 60 s at the lower height, with a w mean of
+    0.8, and of 100 s at the upper one. Record 1 carries 80 s ramps with a
+    700-sample gap in ts and w at the lower height (1.9 %, below
+    ``nan_max_frac``) and a w that is 25 % NaN at the upper one (rejected).
+    Record 2 carries a 1200 s sine in ts and w at the lower height, whose
+    wavelet variance rises over the whole duration grid (no maximum before
+    its 600 s half period), and 80 s ramps
+    with a ts that is 25 % NaN at the upper one (rejected).
+    """
+    rng = np.random.default_rng(3)
+    t = np.arange(TF_REC) / 20.0
+
+    def cell(period, w_mean):
+        saw = _tf_saw(t, period)
+        ts = 20.0 + saw + 0.3 * rng.normal(size=t.size)
+        w = (w_mean + 0.6 * (saw - 0.5) + 0.3 * np.sin(2 * np.pi * t / 37.0)
+             + 0.5 * rng.normal(size=t.size))
+        return ts, w
+
+    cells = {(0, 0): cell(60.0, 0.8), (0, 1): cell(100.0, 0.0)}
+    ts, w = cell(80.0, 0.0)
+    ts[10000:10700] = np.nan
+    w[10000:10700] = np.nan
+    cells[(1, 0)] = (ts, w)
+    ts, w = cell(80.0, 0.0)
+    w[:9000] = np.nan
+    cells[(1, 1)] = (ts, w)
+    slow = np.sin(2 * np.pi * t / 1200.0)
+    cells[(2, 0)] = (20.0 + slow + 0.05 * rng.normal(size=t.size),
+                     0.5 * slow + 0.3 * rng.normal(size=t.size))
+    ts, w = cell(80.0, 0.0)
+    ts[:9000] = np.nan
+    cells[(2, 1)] = (ts, w)
+    path, stored = _tf_plant(tmp_path_factory.mktemp("tf"), 20.0, cells,
+                             heights=(3.0, 10.0), n_records=3)
+    return stored, _tf_run(path, tf2005=True)
+
+
+@pytest.mark.parametrize("cell", [(0, 0), (0, 1), (1, 0)])
+def test_run_tf2005_matches_a_direct_call(tf_planted, cell):
+    stored, ds = tf_planted
+    got = ds.isel(record=cell[0], height=cell[1])
+    ts, w = (pp.fill_gaps(x, 0.1).x for x in stored[cell])
+    expected = _tf_expected(ts, w)
+    assert np.isfinite(list(expected.values())).all()
+    assert set(expected) == {k for k in ds.data_vars if k.startswith("tf_")}
+    for k, v in expected.items():
+        # same samples and arithmetic as the run; 1e-9 is rounding only
+        assert float(got[k]) == pytest.approx(v, rel=1e-9), k
+
+
+@pytest.mark.parametrize("cell, accepted", [((1, 0), True), ((1, 1), False),
+                                            ((2, 1), False)])
+def test_run_tf2005_leaves_a_rejected_window_nan(tf_planted, cell,
+                                                 accepted):
+    _, ds = tf_planted
+    got = ds.isel(record=cell[0], height=cell[1])
+    finite = [bool(np.isfinite(float(got[k])))
+              for k in ds.data_vars if k.startswith("tf_")]
+    assert all(finite) if accepted else not any(finite)
+
+
+@pytest.mark.parametrize("cell, has_max", [((0, 0), True), ((2, 0), False)])
+def test_run_tf2005_without_a_variance_maximum(tf_planted, cell, has_max):
+    _, ds = tf_planted
+    got = ds.isel(record=cell[0], height=cell[1])
+    kept = ("tf_r_Tw", "tf_sign")
+    rest = [k for k in ds.data_vars if k.startswith("tf_") and k not in kept]
+    assert len(rest) == 9
+    for k in kept:
+        assert np.isfinite(float(got[k])), k
+    for k in rest:
+        # without D_e the run writes only r and the crossing direction
+        assert np.isfinite(float(got[k])) == has_max, k
+
+
+def test_run_tf2005_keeps_the_mean_of_w(tf_planted):
+    stored, ds = tf_planted
+    ts, w = stored[(0, 0)]
+    primed = _tf_expected(pp.detrend(ts, "block"), pp.detrend(w, "block"))
+    got = ds.isel(record=0, height=0)
+    for k in ("tf_F_ej_wTs", "tf_F_sw_wTs"):
+        # TF05 p. 97 divides w by sigma_w only; the planted mean shifts the
+        # ejection and sweep terms by more than a tenth of their value
+        assert abs(primed[k] - float(got[k])) > 0.1 * abs(float(got[k])), k
+
+
+def test_run_tf2005_writes_units_and_long_names(tf_planted):
+    _, ds = tf_planted
+    units = {"tf_D_e": "s", "tf_mean_spacing": "s", "tf_sigma_Tx": "s",
+             "tf_F_cs_wTs": "1", "tf_F_ej_wTs": "1", "tf_F_sw_wTs": "1",
+             "tf_F_tot_wTs": "1"}
+    flux = "w Ts' (w not mean-removed), in sigma_w sigma_Ts"
+    long_names = {
+        "tf_D_e": ("characteristic event duration D_e, first clearly "
+                   "expressed Morlet variance maximum of ts (Thomas and "
+                   "Foken 2005)"),
+        "tf_F_cs_wTs": (f"coherent flux F_cs = F_ej + F_sw of {flux} "
+                        "(Zhang et al. 2011)"),
+        "tf_F_ej_wTs": (f"ejection flux F_ej over [-D_e, 0] of {flux} "
+                        "(Zhang et al. 2011)"),
+        "tf_F_sw_wTs": (f"sweep flux F_sw over [0, D_e] of {flux} "
+                        "(Zhang et al. 2011)"),
+        "tf_F_tot_wTs": (f"total flux in the event windows of {flux} "
+                         "(Zhang et al. 2011)"),
+    }
+    for k in (v for v in ds.data_vars if v.startswith("tf_")):
+        assert ds[k].attrs.get("units") == units.get(k), k
+    for k, long_name in long_names.items():
+        assert ds[k].attrs["long_name"] == long_name, k
+
+
+def test_run_tf2005_records_the_detector_defaults(tf_planted):
+    _, ds = tf_planted
+    sig = inspect.signature(ramps.detect_tf2005).parameters
+    grid = ramps.tf_duration_grid()
+    assert ds.attrs["tf2005_prominence"] == sig["prominence"].default
+    assert ds.attrs["tf2005_durations_s"] == (
+        f"{grid[0]:g} to {grid[-1]:g} by {grid[1] - grid[0]:g}")
+
+
+@pytest.mark.parametrize("fs, usable", [(4.0, True), (5.0, False),
+                                        (1.0, False)])
+def test_run_tf2005_needs_an_integer_multiple_of_2_hz(tmp_path, fs, usable):
+    path, _ = _tf_plant(tmp_path, fs, {(0, 0): _tf_sine(fs)}, n_records=1)
+    if usable:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="tf2005")
+            ds = _tf_run(path, tf2005=True).isel(record=0, height=0)
+    else:
+        msg = f"tf2005: sampling rate {fs:g} Hz is not an integer multiple"
+        with pytest.warns(UserWarning, match=msg) as caught:
+            ds = _tf_run(path, tf2005=True).isel(record=0, height=0)
+        assert sum("tf2005" in str(c.message) for c in caught) == 1
+    finite = [bool(np.isfinite(float(ds[k])))
+              for k in ds.data_vars if k.startswith("tf_")]
+    assert all(finite) if usable else not any(finite)

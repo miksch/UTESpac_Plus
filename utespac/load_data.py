@@ -67,6 +67,11 @@ def load_data(
             )
 
             temp = np.genfromtxt(fpath, delimiter=",", filling_values=np.nan)
+            if temp.size == 0:
+                import warnings
+                warnings.warn(f"Table {tname}: {os.path.basename(fpath)} holds "
+                              "no data rows; the table is not loaded.")
+                continue
             if temp.ndim == 1:
                 temp = temp[np.newaxis, :]
 

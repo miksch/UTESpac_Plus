@@ -28,7 +28,11 @@ def _check_unknown(cls, keys, where):
 
 @dataclass(frozen=True)
 class SpikeTestConfig:
-    """Vickers & Mahrt despiking (``[spikeTest]``)."""
+    """Despiking (``[spikeTest]``): Vickers & Mahrt sigma test or MAD test."""
+    method: str = "sigma"           # "sigma" or "mad" (Mauder et al. 2013)
+    # [CITED] q of Mauder et al. (2013), Eq. (1), section 3.1, p. 124:
+    # "q is a threshold value which is set to 7"; used by method = "mad"
+    madThreshold: float = 7.0
     maxRuns: int = 20
     windowSizeFraction: float = 1
     maxConsecutiveOutliers: int = 10
@@ -43,12 +47,38 @@ class SpikeTestConfig:
 
 @dataclass(frozen=True)
 class DiagnosticTestConfig:
-    """Sensor diagnostic limits (``[diagnosticTest]``)."""
+    """Sensor diagnostic limits (``[diagnosticTest]``).
+
+    ``gasDiagnosticMode`` selects how the IRGASON/EC150 gas diagnostic
+    word (``irgaGasDiag``) is applied. ``"mean"`` flags a period whose
+    mean word reaches ``meanGasDiagnosticLimit``. ``"sample"`` sets H2O
+    and CO2 to NaN at every sample whose word is non-zero or missing, or
+    whose H2O or CO2 signal strength lies more than ``sampleSignalMargin``
+    below its period median or below ``minSampleSignal``, padded by
+    ``gasMaskPadSeconds`` on both sides. It flags both gases of the period
+    when those samples exceed ``maxGasDiagnosticPercent`` of it, and the
+    H2O (CO2) of the period when the H2O (CO2) covariance with w changes
+    by more than ``gasMaskStabilityLimit`` as every masked run is widened
+    by ``gasMaskStabilityBuffer``. Fc also falls with LE through its WPL
+    terms under H2O-only rejection.
+    """
     H2OminSignal: float = 0.7
     CO2minSignal: float = 0.7
     meanGasDiagnosticLimit: float = 0.1
     meanSonicDiagnosticLimit: float = 50
     meanLiGasDiagnosticLimit: float = 220
+    gasDiagnosticMode: str = "mean"        # "mean" or "sample"
+    maxGasDiagnosticPercent: float = 1.0   # [%] sample mode only
+    minSampleSignal: float = 0.7           # [-] sample mode only
+    sampleSignalMargin: float = 0.022      # [-] sample mode only
+    gasMaskPadSeconds: float = 0.6         # [s] sample mode only
+    gasMaskStabilityBuffer: float = 10.0   # [s] sample mode only
+    gasMaskStabilityLimit: float = 0.05    # [-] sample mode only
+
+    def __post_init__(self):
+        if self.gasDiagnosticMode not in ("mean", "sample"):
+            raise ValueError(f"diagnosticTest.gasDiagnosticMode must be 'mean' or 'sample', "
+                             f"got {self.gasDiagnosticMode!r}")
 
 
 @dataclass(frozen=True)
@@ -125,6 +155,17 @@ class PFConfig:
     # the threshold tuned for above-canopy sonics can leave too few. Falls
     # back to globalCalcMinWind for any height not listed.
     globalCalcMinWindByHeight: Dict[float, float] = field(default_factory=dict)
+    # [HOUSE] Minimum sample of a global-PF regression, per height and sector:
+    # periods passing the wind filter, and the width [deg] of the smallest arc
+    # holding their directions (a sector narrower than twice this needs half
+    # its own width). Below either the fit may be ill conditioned (an all-NaN
+    # or strongly tilted plane); globalCalcSampleAction says what follows:
+    # "warn" keeps the fit and logs a warning, "nan" also sets its
+    # coefficients to NaN, so the height's _pf samples are NaN for the
+    # periods of that window and sector only.
+    globalCalcMinPeriods: int = 30
+    globalCalcMinDirSpan: float = 90.0
+    globalCalcSampleAction: str = "warn"
 
     @classmethod
     def from_config(cls, config=None, **overrides):
@@ -134,6 +175,9 @@ class PFConfig:
         if obj.globalCalculation not in ("global", "local"):
             raise ValueError("pf.globalCalculation must be 'global' or 'local', "
                              f"got {obj.globalCalculation!r}")
+        if obj.globalCalcSampleAction not in ("warn", "nan"):
+            raise ValueError("pf.globalCalcSampleAction must be 'warn' or 'nan', "
+                             f"got {obj.globalCalcSampleAction!r}")
         return obj
 
     def to_info(self) -> Dict[str, Any]:
@@ -148,6 +192,13 @@ class FluxConfig:
     storeExtraStats: bool = True
     qRef: float = 12
     stabilitySource: str = "hoegstroem1988"
+    lagSearch: str = "off"
+    lagMax: float = 2.0
+    spectralCorrection: str = "off"
+    sonicPathLength: Optional[float] = None     # [m] sonic vertical path
+    irgaPathLength: Optional[float] = None      # [m]
+    irgaSeparationLateral: Optional[float] = None       # [m]
+    irgaSeparationLongitudinal: Optional[float] = None  # [m]
 
     @classmethod
     def from_config(cls, config=None, **overrides):
@@ -161,6 +212,26 @@ class FluxConfig:
         if obj.stabilitySource not in PSI_SOURCES:
             raise ValueError(f"flux.stabilitySource must be one of {sorted(PSI_SOURCES)}, "
                              f"got {obj.stabilitySource!r}")
+        if obj.lagSearch not in ("off", "h2o_co2", "all"):
+            raise ValueError("flux.lagSearch must be 'off', 'h2o_co2' or 'all', "
+                             f"got {obj.lagSearch!r}")
+        if obj.spectralCorrection not in ("off", "massman2000"):
+            raise ValueError(
+                "flux.spectralCorrection must be 'off' or 'massman2000', "
+                f"got {obj.spectralCorrection!r}")
+        # The config does not know the sensor set, so "massman2000" requires
+        # every geometry key [HOUSE].
+        for key in ("sonicPathLength", "irgaPathLength",
+                    "irgaSeparationLateral", "irgaSeparationLongitudinal"):
+            value = getattr(obj, key)
+            if value is None:
+                if obj.spectralCorrection == "massman2000":
+                    raise ValueError(
+                        f"flux.spectralCorrection 'massman2000' needs "
+                        f"flux.{key}")
+            elif value < 0:
+                raise ValueError(
+                    f"flux.{key} must not be negative, got {value!r}")
         return obj
 
     def to_info(self) -> Dict[str, Any]:
@@ -184,11 +255,17 @@ _DEFAULT_TEMPLATE = {
 class RunConfig:
     """Run-level configuration (``run.toml``) plus the three stage configs.
 
-    ``rootFolder`` is the directory holding one folder per site (the
-    ``data/`` tree); it is machine-specific and never read from the
-    packaged TOML.
+    ``rootFolder`` is the configuration root: one folder per site, each
+    holding ``siteInfo.toml`` and ``PFinfo.json``; site discovery resolves
+    against it. ``dataFolder`` is the data root: ``<dataFolder>/<site>/``
+    holds the UTESpac header and 48-h data files (in its ``utespac/``
+    sub-folder when present) and receives the products in ``output/``.
+    ``dataFolder`` defaults to ``rootFolder`` (see :attr:`data_root`), so a
+    single ``data/`` tree carries both. Both are machine-specific and never
+    read from the packaged TOML.
     """
     rootFolder: Optional[str] = None
+    dataFolder: Optional[str] = None
     UTESpacVersion: str = "5.0-Python"
     avgPer: int = 30
     saveRawConditionedData: bool = True
@@ -205,7 +282,7 @@ class RunConfig:
         ``config`` follows :func:`utespac.config.resolve` for ``run.toml``;
         ``qc``/``pf``/``flux`` are a stage dataclass, a dict of overrides, or
         ``None`` (auto-load that stage's TOML). Keyword ``overrides`` are
-        ``RunConfig`` fields (``rootFolder`` included).
+        ``RunConfig`` fields (``rootFolder`` and ``dataFolder`` included).
         """
         raw = _config.resolve("run", config, flatten=False)
         known = {"run", "output", "template"}
@@ -232,6 +309,11 @@ class RunConfig:
                   "flux": _stage(flux, FluxConfig)}
         return cls(**{**vals, **stages, **overrides})
 
+    @property
+    def data_root(self) -> Optional[str]:
+        """Data root: ``dataFolder``, or ``rootFolder`` when it is unset."""
+        return self.rootFolder if self.dataFolder is None else self.dataFolder
+
     def with_(self, **changes) -> "RunConfig":
         """Copy with top-level fields changed (``dataclasses.replace``)."""
         _check_unknown(type(self), changes, "run")
@@ -249,12 +331,13 @@ class RunConfig:
         """The legacy ``info`` dict the processing stages read.
 
         Site facts are added later by ``find_files`` (``SiteInfo.apply_to``),
-        as before.
+        as before. ``info["dataFolder"]`` carries :attr:`data_root`.
         """
         if self.rootFolder is None:
             raise ValueError("RunConfig.rootFolder is not set")
         info: Dict[str, Any] = {
             "rootFolder": str(self.rootFolder),
+            "dataFolder": str(self.data_root),
             "UTESpacVersion": self.UTESpacVersion,
             "avgPer": self.avgPer,
             "saveRawConditionedData": self.saveRawConditionedData,

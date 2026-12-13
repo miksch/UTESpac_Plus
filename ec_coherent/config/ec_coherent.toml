@@ -30,6 +30,8 @@ fluxes = ["uw", "vw", "wTs"]   # MR cospectra D_xy; vw feeds the momentum gap sc
 grid = "trim"                  # trim | interp -- window onto 2^M samples (DECIDE, task doc); trim per gameplan [ASSUMED],
 #                                interp is the Vickers & Mahrt 2003 eq. 8 down-grid (both sources interpolate)  [CITED]
 gap_level_frac = 0.01          # gap "leveling off": accumulative-flux change <= 1% per scale step  [CITED] Vickers 2003 §4
+# gap_tau_min = (unset)        # [s] peak scan skips scales below this (noise guard) [HOUSE]; unset: published scan
+#                                (optional: TOML has no null, so the key stays absent unless a value is wanted)
 
 [quadrant]
 # Quadrant/octant analysis, library/writeups/ec_quadrant.md
@@ -74,6 +76,10 @@ sr_d = 0.0                     # [m] zero-plane displacement for castellvi mode 
 tke_lp_s = 10.0                # [s] centred moving-mean window on u_TKE  [CITED] Mangan 2022 eq. 5 (their sites)
 tke_a_s = 10.0                 # [s] fixed MHAT scale (~40 s period)  [CITED] Mangan 2022 p. 52 (their sites)
 tke_thresh = 1.25              # trigger when a wave's min-to-max amplitude > thresh * record mean  [CITED] Mangan 2022 p. 54
+
+# Thomas & Foken (2005) detector (detect_tf2005) on ts and w_pf
+tf2005 = false                 # add the tf_ record scalars to /ramps; off
+#                                leaves the group unchanged
 
 [coherent_flux]
 # Coherent-structure flux fractions, library/writeups/ec_coherent_flux.md

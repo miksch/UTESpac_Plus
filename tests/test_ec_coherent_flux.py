@@ -14,6 +14,7 @@ import pytest
 from ec_coherent import ECConfig, coherent_flux as cflux, io as ecio
 from ec_coherent.cli import run_file
 from ec_coherent.quadrant import derived_h0
+from ec_coherent.ramps import detect, log_scales
 from ec_helpers import make_hf
 
 FS = 20.0
@@ -190,3 +191,50 @@ def test_module_run_fixed_window_and_turner(tmp_path):
                                 coherent_flux={"event_signals": ("u_pf",), "pairs": ("uw",)})
     ds0 = ecio.read_group(run_file(path, cfg0), "coherent_flux")
     assert ds0.attrs["turner"] == 0 and "F_frac_turner_uw" not in ds0
+
+
+def test_module_run_horizontal_pair_gets_event_estimators_not_quadrant(tmp_path):
+    """uTs (no w') carries the Turner and wavelet estimators; its quadrant fields stay NaN."""
+    path, truth = make_hf(tmp_path / "SYN_hf_GPF_ConstDet_2024_06_01.nc", n_records=2)
+    cfg = ECConfig.from_config(modules=("coherent_flux",),
+                               ramps={"a_max_s": 100.0, "D_min_s": 0.0},
+                               coherent_flux={"window": "fixed", "window_s": 20.0,
+                                              "event_signals": ("u_pf",), "pairs": ("uw", "uTs"),
+                                              "turner": True, "turner_K": 2.0})
+    ds = ecio.read_group(run_file(path, cfg), "coherent_flux")
+    rc, nw = cfg.ramps, truth["n_win"]
+    fs = 10.0                                         # make_hf default sampling rate
+    scales = log_scales(rc.a_min_s, rc.a_max_s, rc.n_scales_per_decade)
+
+    def prime(name, r, ih):
+        """Block-detrended window of the series as stored (float32) in the HF file."""
+        x = truth[name][r * nw:(r + 1) * nw, ih].astype("f4").astype(float)
+        return x - x.mean()
+
+    fields = ("F_tot", "F_cs", "F_t", "F_ej", "F_sw", "ratio", "flux_error")
+    rel = 1e-6                                        # the group is stored as float32 (eps 1.2e-7)
+    for r in range(2):
+        for ih in range(2):
+            up, tp, wp = prime("u_pf", r, ih), prime("ts", r, ih), prime("w_pf", r, ih)
+            assert ds["cov_uTs"].values[r, ih] == pytest.approx(np.mean(up * tp), rel=rel)
+            # quadrant estimator: defined for uw, undefined for the horizontal plane
+            dq = ds["F_ej_quad_uw"].values[r, ih, 0] - ds["F_sw_quad_uw"].values[r, ih, 0]
+            # difference of two float32-stored O(1) fractions: absolute, a few ulps of 1
+            assert dq == pytest.approx(derived_h0(up, wp, w_is=1)["delta_S"], abs=1e-6)
+            for f in ("F_ej", "F_sw", "F_coh"):
+                assert np.isfinite(ds[f"{f}_quad_uw"].values[r, ih]).all()
+                assert np.isnan(ds[f"{f}_quad_uTs"].values[r, ih]).all()
+            # Turner split of the uTs primes
+            tf = cflux.turner_fraction(up, tp, 2.0)
+            assert ds["F_turner_uTs"].values[r, ih] == pytest.approx(tf["F_strong"], rel=rel)
+            assert ds["F_frac_turner_uTs"].values[r, ih] == pytest.approx(tf["frac"], rel=rel)
+            assert ds["ratio_turner_uTs"].values[r, ih] == pytest.approx(tf["ratio"], rel=rel)
+            # wavelet triple decomposition on the u' events, fixed 10 s half window
+            ev = detect(up, fs, scales, slope=rc.slope_u, wavelet=rc.wavelet, peak=rc.peak,
+                        edge_scales=rc.edge_scales, refine=rc.refine, D_min_s=rc.D_min_s)
+            assert ev.n > 0
+            fc = cflux.flux_contribution(up, tp, fs, ev.times, 10.0)
+            for f in fields:
+                assert np.isfinite(fc[f])
+                assert ds[f"{f}_uTs_u"].values[r, ih] == pytest.approx(fc[f], rel=rel)
+            assert bool(ds["valid_uTs_u"].values[r, ih]) == fc["valid"]

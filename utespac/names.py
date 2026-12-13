@@ -237,10 +237,15 @@ VARIABLES: Dict[str, List[Var]] = {
     ],
     "scalar_flux_lateral": [
         _v("u_theta_v_cov_pf", _KMS, "covariance u'theta_v', planar fit + yaw", "uPF_thv", "{hn}m :uPF'theta_v'"),
+        _v("v_theta_v_cov_pf", _KMS, "covariance v'theta_v', planar fit + yaw"),
         _v("u_h2o_cov_pf", "g m-2 s-1", "covariance u'h2o', planar fit + yaw", "uPF_H2O", "{hn}m :uPF'H2O'"),
+        _v("v_h2o_cov_pf", "g m-2 s-1", "covariance v'h2o', planar fit + yaw"),
         _v("u_h2o_wpl_cov_pf", "g m-2 s-1", "covariance u'h2o_wpl', planar fit + yaw", "uPF_H2O_WPL", "{hn}m :uPF'H2O_WPL'"),
+        _v("v_h2o_wpl_cov_pf", "g m-2 s-1", "covariance v'h2o_wpl', planar fit + yaw"),
         _v("u_co2_cov_pf", "kg m-2 s-1", "covariance u'co2', planar fit + yaw", "uPF_CO2", "{hn}m :uPF'CO2'"),
+        _v("v_co2_cov_pf", "kg m-2 s-1", "covariance v'co2', planar fit + yaw"),
         _v("u_co2_wpl_cov_pf", "kg m-2 s-1", "covariance u'co2_wpl', planar fit + yaw", "uPF_CO2_WPL", "{hn}m :uPF'CO2_WPL'"),
+        _v("v_co2_wpl_cov_pf", "kg m-2 s-1", "covariance v'co2_wpl', planar fit + yaw"),
     ],
     "latent_heat": [
         _v("Lv", "J g-1", "latent heat of vaporisation at the reference temperature", "Lv", "{hn}m Lv(J/g)"),
@@ -252,6 +257,7 @@ VARIABLES: Dict[str, List[Var]] = {
         _v("LE_wpl_pf", "W m-2", "latent heat flux with the WPL correction, planar fit + yaw", "LE_WPL_wPF", "{hn}m WPL, wPF' (W/m^2)"),
         _v("LE_o2_raw", "W m-2", "latent heat flux with the oxygen correction, no WPL, unrotated sonic axes", "LE_O2_w", "{hn}m O2 no WPL,w' (W/m^2)"),
         _v("LE_o2_pf", "W m-2", "latent heat flux with the oxygen correction, no WPL, planar fit + yaw", "LE_O2_wPF", "{hn}m O2 no WPL,wPF' (W/m^2)"),
+        _v("lag_h2o", "s", "time lag applied to rho_v against wPF' (maximum |covariance|; 0 where the search resolves none)"),
     ],
     "flux_qc": [
         _v("Tau_ssitc", "1", "SSITC flag for Tau (Foken 0/1/2)", "TAU_SSITC", "{hn}m:TAU_SSITC_TEST"),
@@ -262,13 +268,60 @@ VARIABLES: Dict[str, List[Var]] = {
         _v("LE_ss", "1", "steady-state-only flag for LE", "LE_SS", "{hn}m:LE_SS_ONLY_TEST"),
         _v("Fc_ssitc", "1", "SSITC flag for Fc (Foken 0/1/2)", "FC_SSITC", "{hn}m:FC_SSITC_TEST"),
         _v("Fc_ss", "1", "steady-state-only flag for Fc", "FC_SS", "{hn}m:FC_SS_ONLY_TEST"),
+        _v("scf_H", "1",
+           "Massman (2000) spectral correction factor of w'Ts', the leading "
+           "covariance of H_pf, true over measured; not applied to the "
+           "stored flux"),
+        _v("scf_LE", "1",
+           "Massman (2000) spectral correction factor of w'h2o', the "
+           "leading covariance of LE_wpl_pf, true over measured; not "
+           "applied to the stored flux"),
+        _v("scf_Fc", "1",
+           "Massman (2000) spectral correction factor of w'co2', the "
+           "leading covariance of Fc_wpl_pf, true over measured; not "
+           "applied to the stored flux"),
+        _v("gas_diag_frac", "1",
+           "fraction of the period's samples masked by the IRGA gas "
+           "diagnostic word or signal strength, after padding; their H2O and "
+           "CO2 are set to NaN (diagnosticTest.gasDiagnosticMode = sample only)"),
+        _v("gas_mask_rel_h2o", "1",
+           "relative change of the conditioned w'h2o' covariance when every "
+           "masked run is widened by gasMaskStabilityBuffer, over "
+           "max(|cov|, run median |cov|); NaN without masked samples "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_mask_rel_co2", "1",
+           "relative change of the conditioned w'co2' covariance when every "
+           "masked run is widened by gasMaskStabilityBuffer, over "
+           "max(|cov|, run median |cov|); NaN without masked samples "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_reject", "1",
+           "IRGA gas diagnostic rejection of either gas: 0 kept, 1 masked "
+           "fraction above maxGasDiagnosticPercent, 2 mask stability of the "
+           "H2O or CO2 covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only)"),
+        _v("gas_reject_h2o", "1",
+           "IRGA gas diagnostic rejection of the H2O terms (LE, the H2O "
+           "statistics and every WPL term built on H2O): 0 kept, 1 masked "
+           "fraction above maxGasDiagnosticPercent, 2 mask stability of the "
+           "w'h2o' covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only). The sensible heat flux with "
+           "the humidity (Schotanus) correction (H_raw, H_pf, w_t_air_cov_*) "
+           "is also NaN, as under the whole-record H2O flag, and Fc falls "
+           "with LE through its WPL term"),
+        _v("gas_reject_co2", "1",
+           "IRGA gas diagnostic rejection of the CO2 terms (Fc and the CO2 "
+           "statistics): 0 kept, 1 masked fraction above "
+           "maxGasDiagnosticPercent, 2 mask stability of the w'co2' "
+           "covariance above gasMaskStabilityLimit, 3 both "
+           "(gasDiagnosticMode = sample only)"),
     ],
     "co2_flux": [
         _v("w_co2_cov_raw", "kg m-2 s-1", "covariance w'rho_c' (CO2 mass flux), unrotated sonic axes", "Fc_w", "{hn}m w':CO2(kg/m^2s)"),
         _v("w_co2_cov_pf", "kg m-2 s-1", "covariance w'rho_c' (CO2 mass flux), planar fit + yaw", "Fc_wPF", "{hn}m wPF':CO2(kg/m^2s)"),
-        _v("Fc_wpl_pf", "mol m-2 s-1", "CO2 flux with the WPL correction, planar fit + yaw", "Fc_WPL", "{hn}m WPL,wPF':CO2(mol/m^2s)"),
+        _v("Fc_wpl_pf", "kg m-2 s-1", "CO2 flux with the WPL correction, planar fit + yaw", "Fc_WPL", "{hn}m WPL,wPF':CO2(kg/m^2s)"),
         _v("w_co2_wpl_cov_pf", "kg m-2 s-1", "covariance w'rho_c' with the WPL density term, planar fit + yaw", "wPF_CO2WPL", "{hn}m: wPF'CO2_WPL'(m/s kg/m^3)"),
         _v("co2_mole_fraction", "umol mol-1", "CO2 mole fraction in moist air", "ppm", "{hn}m: CO2 (ppm, moist-air molar ratio)"),
+        _v("lag_co2", "s", "time lag applied to rho_c against wPF' (maximum |covariance|; 0 where the search resolves none)"),
     ],
     "temperature": [
         _v("theta_fw", "degC", "fine-wire potential temperature, period mean", "theta_fw", "{hn} m: theta_fw"),

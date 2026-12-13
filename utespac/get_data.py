@@ -16,6 +16,7 @@ def get_data(
     qualifier: str = None,
     rows=None,
     fmt: str = "nc",
+    data_folder: Optional[str] = None,
 ) -> Dict:
     """Load and vertically concatenate processed UTESpac output files.
 
@@ -51,7 +52,8 @@ def get_data(
     Parameters
     ----------
     root_folder : str
-        Root directory containing ``site*`` sub-directories.
+        Configuration root containing the site folders; the site is
+        resolved against it.
     site : str or int
         Site folder name, bare legacy id, or 1-based index into the sorted
         site list; required.
@@ -61,6 +63,9 @@ def get_data(
         Substring that must appear in output file names (e.g. ``'LPF'``).
     rows : int, list, or 0
         0 → all rows; integer → first N rows; list → specific row indices.
+    data_folder : str or None
+        Data root holding ``<site>/output``; ``None`` reads the products
+        under ``root_folder``.
 
     Returns
     -------
@@ -77,7 +82,8 @@ def get_data(
     else:
         site_dir = resolve_site_dir(root_folder, site)
 
-    site_path = os.path.join(root_folder, site_dir, "output")
+    data_root = root_folder if data_folder is None else data_folder
+    site_path = os.path.join(data_root, site_dir, "output")
     if not os.path.isdir(site_path):
         raise FileNotFoundError(f"Output folder not found: {site_path}")
 
@@ -246,12 +252,14 @@ def get_data(
 
 
 def get_frames(root_folder: str, site=None, avg_per: int = None, qualifier: str = None,
-               rows=None, fmt: str = "nc") -> Dict:
+               rows=None, fmt: str = "nc", data_folder: Optional[str] = None) -> Dict:
     """:func:`get_data` as pandas DataFrames (``DatetimeIndex`` named ``time``,
-    header labels as columns); see :func:`utespac.labeled.to_frames`."""
+    header labels as columns); see :func:`utespac.labeled.to_frames`.
+    *data_folder* is the data root, as in :func:`get_data`."""
     from .labeled import to_frames
     return to_frames(get_data(root_folder, site=site, avg_per=avg_per,
-                              qualifier=qualifier, rows=rows, fmt=fmt))
+                              qualifier=qualifier, rows=rows, fmt=fmt,
+                              data_folder=data_folder))
 
 
 def _read_nc_as_legacy(path: str) -> Dict:
