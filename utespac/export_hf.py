@@ -121,10 +121,22 @@ def write_hf(run: Run, out_path, output: Optional[Dict] = None, attrs: Optional[
     with nc.Dataset(out_path, "w", format="NETCDF4") as ds:
         # -- global attributes ------------------------------------------------------
         g = run_attrs(info, output)
+        diag = info.get("diagnosticTest", {}) or {}
+        title = "UTESpac high-frequency series (rotated, despiked, gap-interpolated)"
+        if diag.get("gasDiagnosticMode", "mean") == "sample":
+            title = ("UTESpac high-frequency series (rotated, despiked, gap-interpolated; "
+                     "rho_h2o and rho_co2 NaN where the gas diagnostic mask applies, "
+                     "see gas_mask)")
+            g["gas_mask"] = json.dumps({
+                "mode": "sample",
+                "min_sample_signal": diag.get("minSampleSignal"),
+                "sample_signal_margin": diag.get("sampleSignalMargin"),
+                "pad_seconds": diag.get("gasMaskPadSeconds"),
+            })
         g.update({
             "Conventions": "CF-1.10",
             "utespac_format": FORMAT,
-            "title": "UTESpac high-frequency series (rotated, despiked, gap-interpolated)",
+            "title": title,
             "sampling_frequency_hz_measured": fs,
             "detrend_upstream": g.get("detrend", ""),
             "rotation": "planar_fit+yaw (applied upstream by UTESpac sonic_rotation)",
