@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 import numpy as np
+from scipy.stats import kurtosis as scipy_kurtosis
 from scipy.stats import skew as scipy_skew
 
 from ..calc_dissipation_rate import calc_dissipation_rate
@@ -135,6 +136,14 @@ def _skew(x: np.ndarray) -> float:
     return float(scipy_skew(v, bias=False))
 
 
+def _kurt(x: np.ndarray) -> float:
+    """Non-excess kurtosis (Gaussian 3), bias-corrected as ``_skew``; NaN below four finite samples."""
+    v = x[~np.isnan(x)]
+    if len(v) < 4:
+        return np.nan
+    return float(scipy_kurtosis(v, fisher=False, bias=False))
+
+
 # Statistics that depend on the IRGA H2O series, by output group: the H2O
 # terms themselves and every WPL variant, whose rhov_ext / rhoc_ext carry
 # H2O' and the H2O-corrected T_air'. Set to NaN when the sample-mode gas
@@ -149,6 +158,7 @@ _H2O_DEPENDENT = {
     "delta_flux": ("w_h2o_delta_flux_pf", "w_h2o_wpl_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
     "delta_time": ("w_h2o_delta_time_pf", "w_h2o_wpl_delta_time_pf", "w_co2_wpl_delta_time_pf"),
     "skewness": ("h2o_skew", "h2o_wpl_skew", "co2_wpl_skew"),
+    "kurtosis": ("h2o_kurt", "h2o_wpl_kurt", "co2_wpl_kurt"),
     "scalar_flux_lateral": ("u_h2o_cov_pf", "v_h2o_cov_pf", "u_h2o_wpl_cov_pf",
                             "v_h2o_wpl_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
     "transport": ("w_h2o_transport_pf", "w_h2o_wpl_transport_pf", "w_co2_wpl_transport_pf"),
@@ -166,6 +176,7 @@ _CO2_DEPENDENT = {
     "delta_flux": ("w_co2_delta_flux_pf", "w_co2_wpl_delta_flux_pf"),
     "delta_time": ("w_co2_delta_time_pf", "w_co2_wpl_delta_time_pf"),
     "skewness": ("co2_skew", "co2_wpl_skew"),
+    "kurtosis": ("co2_kurt", "co2_wpl_kurt"),
     "scalar_flux_lateral": ("u_co2_cov_pf", "v_co2_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf"),
     "transport": ("w_co2_transport_pf", "w_co2_wpl_transport_pf"),
     "co2_flux": ("co2_mole_fraction",),
@@ -387,7 +398,7 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
 
     # ====================================================================
     # H2O-based fluxes (latent_heat, sigma/eta/correlation, skewness,
-    # scalar_flux_lateral, transport)
+    # kurtosis, scalar_flux_lateral, transport)
     # ====================================================================
     H2Op = rhov_ext = rho_CO2p = rhoc_ext = None
     if lev.h2o is not None:
@@ -545,10 +556,12 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
                 r.put("delta_time", "w_co2_wpl_delta_time_pf", find_delta_time(wPF_P, rho_CO2p + rhoc_ext))
                 r.put("delta_time", "w_co2_delta_time_pf", find_delta_time(wPF_P, rho_CO2p))
 
-            # skewness, lateral flux contributions, turbulent transport
+            # skewness, kurtosis, lateral flux contributions, turbulent transport
             if rot:
-                r.blank("skewness", "u_skew_pf", "v_skew_pf", "w_skew_pf", "theta_v_skew",
+                r.blank("skewness", "u_skew_pf", "v_skew_pf", "w_skew_pf", "ts_skew", "theta_v_skew",
                         "h2o_skew", "h2o_wpl_skew", "co2_skew", "co2_wpl_skew")
+                r.blank("kurtosis", "u_kurt_pf", "v_kurt_pf", "w_kurt_pf", "ts_kurt", "theta_v_kurt",
+                        "h2o_kurt", "h2o_wpl_kurt", "co2_kurt", "co2_wpl_kurt")
                 r.blank("scalar_flux_lateral", "u_theta_v_cov_pf", "v_theta_v_cov_pf",
                         "u_h2o_cov_pf", "v_h2o_cov_pf", "u_h2o_wpl_cov_pf", "v_h2o_wpl_cov_pf",
                         "u_co2_cov_pf", "v_co2_cov_pf", "u_co2_wpl_cov_pf", "v_co2_wpl_cov_pf")
@@ -557,9 +570,18 @@ def compute_period(lev: LevelInputs, ref: ReferenceState, opts: FluxOptions,
             else:
                 r.values["skewness"] = {
                     "u_skew_pf": _skew(uPF_P), "v_skew_pf": _skew(vPF_P), "w_skew_pf": _skew(wPF_P),
-                    "theta_v_skew": _skew(ThvP), "h2o_skew": _skew(H2Op),
+                    "ts_skew": _skew(TsP), "theta_v_skew": _skew(ThvP), "h2o_skew": _skew(H2Op),
                     "h2o_wpl_skew": _skew(H2Op + rhov_ext * 1e3),
                     "co2_skew": _skew(rho_CO2p), "co2_wpl_skew": _skew(rho_CO2p + rhoc_ext)}
+                r.values["kurtosis"] = {
+                    "u_kurt_pf": _kurt(uPF_P), "v_kurt_pf": _kurt(vPF_P), "w_kurt_pf": _kurt(wPF_P),
+                    "ts_kurt": _kurt(TsP), "theta_v_kurt": _kurt(ThvP), "h2o_kurt": _kurt(H2Op),
+                    "h2o_wpl_kurt": _kurt(H2Op + rhov_ext * 1e3),
+                    "co2_kurt": _kurt(rho_CO2p), "co2_wpl_kurt": _kurt(rho_CO2p + rhoc_ext)}
+                if tsf:
+                    # the Tson flag masks the Ts moments only, as ts_sigma
+                    r.blank("skewness", "ts_skew")
+                    r.blank("kurtosis", "ts_kurt")
                 r.values["scalar_flux_lateral"] = {
                     "u_theta_v_cov_pf": np.nanmean(uPF_P * ThvP),
                     "v_theta_v_cov_pf": np.nanmean(vPF_P * ThvP),

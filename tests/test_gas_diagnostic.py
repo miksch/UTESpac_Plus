@@ -461,7 +461,7 @@ def test_h2o_only_instability_keeps_the_co2_gate(stability):
     lev = _level(run)
     assert lev.h2o_flag[STAB_BAD] and not lev.co2_flag[STAB_BAD]
     for group, name in (("co2_flux", "w_co2_cov_pf"), ("co2_flux", "w_co2_cov_raw"),
-                        ("sigma", "co2_sigma"), ("skewness", "co2_skew"),
+                        ("sigma", "co2_sigma"), ("skewness", "co2_skew"), ("kurtosis", "co2_kurt"),
                         ("correlation", "w_co2_corr_pf")):
         assert np.isfinite(_value(products, group, name, STAB_BAD)), name
     assert np.isnan(_value(products, "latent_heat", "LE_wpl_pf", STAB_BAD))
@@ -529,6 +529,22 @@ def test_statistics_of_a_rejected_gas_are_nan(stability, gas, period):
     assert kept
     for group, name in kept:
         assert np.isfinite(_value(products, group, name, period)), (group, name)
+
+
+def test_kurtosis_follows_skewness_under_gas_rejection(stability):
+    """The kurtosis twins of the H2O- and CO2-dependent skewness entries
+    are rejected with them, and only with them."""
+    _, _, products = stability
+    assert engine._H2O_DEPENDENT.get("kurtosis") == ("h2o_kurt", "h2o_wpl_kurt", "co2_wpl_kurt")
+    assert engine._CO2_DEPENDENT.get("kurtosis") == ("co2_kurt", "co2_wpl_kurt")
+    for name in products["skewness"].data_vars:
+        twin = name.replace("_skew", "_kurt")
+        np.testing.assert_array_equal(np.isnan(products["kurtosis"][twin].values),
+                                      np.isnan(products["skewness"][name].values), err_msg=name)
+    assert np.isnan(_value(products, "kurtosis", "h2o_kurt", STAB_BAD))
+    assert np.isfinite(_value(products, "kurtosis", "co2_kurt", STAB_BAD))
+    assert np.isnan(_value(products, "kurtosis", "co2_kurt", STAB_CO2))
+    assert np.isfinite(_value(products, "kurtosis", "h2o_kurt", STAB_CO2))
 
 
 @pytest.mark.parametrize("mode", ["mean", "sample"])

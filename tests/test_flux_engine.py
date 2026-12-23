@@ -6,6 +6,7 @@ import re
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.stats import kurtosis as scipy_kurtosis
 
 from utespac import names, stages
 from utespac.flux import engine
@@ -566,3 +567,81 @@ def test_flux_stage_threads_the_spectral_correction_settings(
     assert seen == ({(3600.0, SONIC_PATH, SONIC_PATH, None, None),
                      (3600.0, SONIC_PATH, IRGA_PATH, SEP_LAT, SEP_LON)}
                     if keys else set())
+
+
+def test_moments_of_a_gaussian_draw():
+    x = np.random.default_rng(3).normal(size=200_000)
+    # standard errors sqrt(24/n) = 0.011 and sqrt(6/n) = 0.0055: about 4.5 and 5.5 of them
+    assert engine._kurt(x) == pytest.approx(3.0, abs=0.05)
+    assert engine._skew(x) == pytest.approx(0.0, abs=0.03)
+
+
+def test_kurtosis_is_the_bias_corrected_plain_moment():
+    """25 each of -1 and +1: biased excess g2 = -2, bias-corrected excess
+    G2 = ((n+1) g2 + 6)(n-1) / ((n-2)(n-3)), plain kurtosis G2 + 3."""
+    x = np.repeat([-1.0, 1.0], 25)
+    n, g2 = len(x), -2.0
+    expected = ((n + 1) * g2 + 6) * (n - 1) / ((n - 2) * (n - 3)) + 3.0
+    assert scipy_kurtosis(x, fisher=False, bias=True) == pytest.approx(1.0, abs=1e-12)
+    assert engine._kurt(x) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize("moment, n_min", [(engine._kurt, 4), (engine._skew, 3)])
+@pytest.mark.parametrize("short", [True, False])
+def test_moments_need_their_minimum_finite_count(moment, n_min, short):
+    x = np.array([0.0, 1.0, 3.0, 7.0])[:n_min - 1 if short else n_min]
+    x = np.concatenate([x, [np.nan, np.nan]])
+    assert np.isnan(moment(x)) == short
+
+
+@pytest.mark.parametrize("moment", [engine._kurt, engine._skew])
+def test_moments_drop_nans(moment):
+    finite = np.random.default_rng(4).gamma(2.0, size=500)
+    gappy = np.insert(finite, [0, 17, 17, 250, 500], np.nan)
+    assert moment(gappy) == moment(finite)
+    assert np.isfinite(moment(finite))
+
+
+@pytest.mark.parametrize("ts_flagged", [True, False])
+def test_tson_flag_masks_only_the_ts_moments(ts_flagged):
+    lev = _level()
+    lev.Ts_flag[:] = ts_flagged
+    r = _run(lev)
+    for group, ts_key in (("skewness", "ts_skew"), ("kurtosis", "ts_kurt")):
+        assert np.isnan(r.values[group][ts_key]) == ts_flagged, ts_key
+        for key, value in r.values[group].items():
+            if key != ts_key:
+                assert np.isfinite(value), key
+
+
+def _plain_kurtosis(x):
+    return scipy_kurtosis(x[~np.isnan(x)], fisher=False, bias=False)
+
+
+def test_kurtosis_columns_take_the_skewness_series():
+    lev = _level()
+    lev.theta_son = lev.T_son + 0.5 * lev.w ** 2      # theta_v' heavy-tailed, unlike Ts'
+    r = _run(lev)
+    kurt, s = r.values["kurtosis"], r.samples
+    assert kurt["h2o_wpl_kurt"] == pytest.approx(
+        _plain_kurtosis(s["rhovPrime"] + s["rhovextenalPrime"]), rel=1e-12)
+    # kurtosis is scale-free; the mg m-3 samples differ from the kg m-3 series by rounding only
+    assert kurt["co2_wpl_kurt"] == pytest.approx(
+        _plain_kurtosis(s["rhoCO2Prime"] + s["rhoCO2extenalPrime"]), rel=1e-9)
+    assert kurt["h2o_kurt"] == pytest.approx(_plain_kurtosis(s["rhovPrime"]), rel=1e-12)
+    assert kurt["co2_kurt"] == pytest.approx(_plain_kurtosis(s["rhoCO2Prime"]), rel=1e-9)
+    ts = lev.T_son[:N_SAMP]
+    assert kurt["ts_kurt"] == pytest.approx(_plain_kurtosis(ts - ts.mean()), rel=1e-12)
+    assert kurt["theta_v_kurt"] - kurt["ts_kurt"] > 1.0
+
+
+@pytest.mark.parametrize("flag", [None, "rot_flag", "Ts_flag"])
+def test_kurtosis_nan_pattern_follows_skewness(flag):
+    lev = _level()
+    if flag is not None:
+        getattr(lev, flag)[:] = True
+    r = _run(lev)
+    skew, kurt = r.values["skewness"], r.values["kurtosis"]
+    assert {k.replace("_skew", "_kurt") for k in skew} == set(kurt)
+    for key, value in skew.items():
+        assert np.isnan(value) == np.isnan(kurt[key.replace("_skew", "_kurt")]), key

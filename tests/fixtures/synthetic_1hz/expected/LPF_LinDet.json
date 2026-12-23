@@ -15,6 +15,7 @@
   "eta",
   "flux_qc",
   "humidity",
+  "kurtosis",
   "latent_heat",
   "momentum",
   "obukhov",
@@ -183,6 +184,18 @@
    "rho_air_dry_10.85",
    "rho_h2o_10.85"
   ],
+  "kurtosis": [
+   "time",
+   "u_kurt_pf_10.85",
+   "v_kurt_pf_10.85",
+   "w_kurt_pf_10.85",
+   "ts_kurt_10.85",
+   "theta_v_kurt_10.85",
+   "h2o_kurt_10.85",
+   "h2o_wpl_kurt_10.85",
+   "co2_kurt_10.85",
+   "co2_wpl_kurt_10.85"
+  ],
   "latent_heat": [
    "time",
    "Lv_10.85",
@@ -302,6 +315,7 @@
    "u_skew_pf_10.85",
    "v_skew_pf_10.85",
    "w_skew_pf_10.85",
+   "ts_skew_10.85",
    "theta_v_skew_10.85",
    "h2o_skew_10.85",
    "h2o_wpl_skew_10.85",

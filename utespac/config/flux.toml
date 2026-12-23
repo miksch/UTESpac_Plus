@@ -5,7 +5,7 @@
 detrendingFormat = "linear"   # "linear" or "constant" (block average) per period
 calcDissipation = false       # TKE dissipation rate from the compensated structure function (slow)
 storeExtraStats = true        # correlation, obukhov, eta, delta_flux, delta_time, transport,
-#                               dissipation, skewness, sensible_heat_snsp
+#                               dissipation, skewness, kurtosis, sensible_heat_snsp
 qRef = 12                     # [g/kg] reference specific humidity when no humidity sensor exists
 stabilitySource = "hoegstroem1988"  # psi_m/psi_h coefficients (Foken 2008 A4):
                               # "hoegstroem1988" (Businger recalculated, recommended),
