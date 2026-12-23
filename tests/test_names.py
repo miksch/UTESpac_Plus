@@ -76,7 +76,9 @@ def test_new_columns_present():
                    "v_theta_v_cov_pf", "v_h2o_cov_pf", "v_h2o_wpl_cov_pf",
                    "v_co2_cov_pf", "v_co2_wpl_cov_pf", "lag_h2o", "lag_co2",
                    "scf_H", "scf_LE", "scf_Fc", "gas_diag_frac", "gas_mask_rel_h2o",
-                   "gas_mask_rel_co2", "gas_reject", "gas_reject_h2o", "gas_reject_co2"}
+                   "gas_mask_rel_co2", "gas_reject", "gas_reject_h2o", "gas_reject_co2",
+                   "ts_skew", "u_kurt_pf", "v_kurt_pf", "w_kurt_pf", "ts_kurt", "theta_v_kurt",
+                   "h2o_kurt", "h2o_wpl_kurt", "co2_kurt", "co2_wpl_kurt"}
 
 
 def test_csv_header():

@@ -87,7 +87,7 @@ result.ok, [d.paths for d in result.dates]
 
 One netCDF per site and processing date, `data/<SITE>/output/<SITE>_<avgPer>minAvg_<PF>_<Det>_<date>.nc` (format `utespac-run-3`). The averaged products are groups under `products/`, on `(time, height)`:
 
-`sensible_heat`, `sensible_heat_lateral`, `sensible_heat_snsp`, `momentum`, `tke`, `sigma`, `correlation`, `obukhov`, `scaling`, `eta`, `delta_flux`, `delta_time`, `transport`, `dissipation`, `skewness`, `scalar_flux_lateral`, `latent_heat`, `co2_flux`, `flux_qc`, `temperature`, `humidity`.
+`sensible_heat`, `sensible_heat_lateral`, `sensible_heat_snsp`, `momentum`, `tke`, `sigma`, `correlation`, `obukhov`, `scaling`, `eta`, `delta_flux`, `delta_time`, `transport`, `dissipation`, `skewness`, `kurtosis`, `scalar_flux_lateral`, `latent_heat`, `co2_flux`, `flux_qc`, `temperature`, `humidity`.
 
 Variable names use `[A-Za-z0-9_]` only, lowercase except the field's flux and scale symbols (`H`, `LE`, `Fc`, `Tau`, `TKE`, `L`, `Lv`), and read operands, then statistic, then qualifiers, with the frame last — `_raw` unrotated sonic axes, `_pf` planar fit + yaw, `_tilt` planar-fit frame: `w_theta_v_cov_pf`, `u_w_cov_pf`, `w_sigma_pf`, `Tau_pf`, `ustar_pf`, `LE_wpl_pf`, `Fc_wpl_pf`, `rho_air_moist`. Units and the readable formula are CF attributes (`units`, `long_name`), never part of the name. `utespac/names.py` is the single source of truth; `utespac-run-2` files are read through a rename shim.
 

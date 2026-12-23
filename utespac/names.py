@@ -40,6 +40,7 @@ GROUPS: Dict[str, str] = {
     "turbtr": "transport",
     "epsilon": "dissipation",
     "skew": "skewness",
+    "kurt": "kurtosis",  # no legacy table
     "H_SNSP": "sensible_heat_snsp",
     "Flux_lat": "scalar_flux_lateral",
     "LHflux": "latent_heat",
@@ -223,11 +224,23 @@ VARIABLES: Dict[str, List[Var]] = {
         _v("u_skew_pf", "1", "skewness of u, planar fit + yaw", "skew_uPF", "{hn}m :skew_uPF"),
         _v("v_skew_pf", "1", "skewness of v, planar fit + yaw", "skew_vPF", "{hn}m :skew_vPF"),
         _v("w_skew_pf", "1", "skewness of w, planar fit + yaw", "skew_wPF", "{hn}m :skew_wPF"),
+        _v("ts_skew", "1", "skewness of the sonic temperature"),
         _v("theta_v_skew", "1", "skewness of the sonic virtual potential temperature", "skew_Theta_v", "{hn}m :skew_Theta_v"),
         _v("h2o_skew", "1", "skewness of the water vapour density", "skew_H2O", "{hn}m :skew_H2O"),
         _v("h2o_wpl_skew", "1", "skewness of the WPL-corrected water vapour density", "skew_H2O_WPL", "{hn}m :skew_H2O_WPL"),
         _v("co2_skew", "1", "skewness of the CO2 density", "skew_CO2", "{hn}m :skew_CO2"),
         _v("co2_wpl_skew", "1", "skewness of the WPL-corrected CO2 density", "skew_CO2_WPL", "{hn}m :skew_CO2_WPL"),
+    ],
+    "kurtosis": [
+        _v("u_kurt_pf", "1", "kurtosis of u, planar fit + yaw"),
+        _v("v_kurt_pf", "1", "kurtosis of v, planar fit + yaw"),
+        _v("w_kurt_pf", "1", "kurtosis of w, planar fit + yaw"),
+        _v("ts_kurt", "1", "kurtosis of the sonic temperature"),
+        _v("theta_v_kurt", "1", "kurtosis of the sonic virtual potential temperature"),
+        _v("h2o_kurt", "1", "kurtosis of the water vapour density"),
+        _v("h2o_wpl_kurt", "1", "kurtosis of the WPL-corrected water vapour density"),
+        _v("co2_kurt", "1", "kurtosis of the CO2 density"),
+        _v("co2_wpl_kurt", "1", "kurtosis of the WPL-corrected CO2 density"),
     ],
     "sensible_heat_snsp": [
         _v("u_theta_v_cov_snsp", _KMS, "covariance u'theta_v' in the slope-normal / slope-parallel frame", "uTHv", "{hn}m :uTHv"),
@@ -342,7 +355,7 @@ VARIABLES: Dict[str, List[Var]] = {
 # storage order of the groups in the run file and the legacy dict
 GROUP_ORDER: List[str] = [GROUPS[k] for k in (
     "H", "Hlat", "tau", "tke", "sigma", "R", "L", "scaling", "eta", "delta_flux_ctrb",
-    "delta_time_ctrb", "turbtr", "epsilon", "skew", "H_SNSP", "Flux_lat", "LHflux",
+    "delta_time_ctrb", "turbtr", "epsilon", "skew", "kurt", "H_SNSP", "Flux_lat", "LHflux",
     "fluxQC", "CO2flux", "derivedT", "specificHum")]
 
 # high-frequency netCDF: utespac-hf-1 name -> utespac-hf-2 name

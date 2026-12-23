@@ -65,3 +65,18 @@ def test_flux_tables_t_fw_sigma_only_with_fine_wire_and_store_rules():
     out = with_fw.store({}, store_extra=True)
     assert out["co2_fluxHeader"] == ["time", "co2_mole_fraction_10"]
     assert "obukhovHeader" in out and out["obukhov"].shape == (2, 1)   # time column only
+
+
+def test_kurtosis_group_follows_skewness():
+    kurt = FluxTable(TABLE_SPECS["kurtosis"], 1, [10.0])
+    assert kurt.labels[1:] == [f"{c}_10" for c in (
+        "u_kurt_pf", "v_kurt_pf", "w_kurt_pf", "ts_kurt", "theta_v_kurt",
+        "h2o_kurt", "h2o_wpl_kurt", "co2_kurt", "co2_wpl_kurt")]
+    skew = FluxTable(TABLE_SPECS["skewness"], 1, [10.0])
+    assert skew.labels.index("ts_skew_10") == skew.labels.index("w_skew_pf_10") + 1
+    assert STORE_ORDER.index("kurtosis") == STORE_ORDER.index("skewness") + 1
+    tabs = FluxTables(1, [10.0], has_fw=False)
+    tabs.set_time(0, 7.0)
+    tabs["kurtosis"].set(0, 10.0, "w_kurt_pf", 3.0)
+    assert "kurtosis" not in tabs.store({}, store_extra=False)
+    assert tabs.store({}, store_extra=True)["kurtosisHeader"] == ["time", "w_kurt_pf_10"]

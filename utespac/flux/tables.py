@@ -21,7 +21,8 @@ from ..names import GROUP_ORDER, VARIABLES, csv_header
 
 # groups written only with info["storeExtraStats"]
 _EXTRA_GROUPS = frozenset({"correlation", "obukhov", "eta", "delta_flux", "delta_time",
-                           "transport", "dissipation", "skewness", "sensible_heat_snsp"})
+                           "transport", "dissipation", "skewness", "kurtosis",
+                           "sensible_heat_snsp"})
 # columns of a group that carry no height, in header order after "time"
 _FIXED_COLUMNS: Dict[str, Tuple[str, ...]] = {"sensible_heat": ("rho_air_ref", "cp_ref")}
 # groups assembled in the flux stage from the level inputs, not from a FluxTable
